@@ -17,12 +17,10 @@ Combines two long-running checks from proposal Sec 7.2.2 into one service:
      injected into `raw-alerts`. It is NOT expected to become a real Incident —
      doing that would pollute the incidents table, trigger real agent actions,
      and require coordinating a skip-path through the Orchestrator on the
-     other host. Instead, Normalizer and Detection Engine (both of which run
-     on THIS host, alongside this monitor) are given a small patch (see
-     ../patches/normalizer_heartbeat_patch.py and
-     ../patches/detection_engine_heartbeat_patch.py) that recognizes this
-     event_type and short-circuits it straight to a dedicated topic,
-     `pipeline-heartbeat-ack`, instead of running full validation/detection.
+     other host. Instead the Normalizer and Enricher pass the marker through
+     unchanged and the Detection Engine acknowledges it on the dedicated
+     topic `pipeline-heartbeat-ack` instead of running detection (built in,
+     see PIPELINE_HEARTBEAT_EVENT_TYPE in shared/constants.py).
      This proves liveness of raw-alerts -> normalized-events -> enriched-events
      -> detection-engine-passthrough, i.e. the entire ingestion pipeline this
      host owns, without touching the Orchestrator or agents at all.
@@ -30,6 +28,7 @@ Combines two long-running checks from proposal Sec 7.2.2 into one service:
 
 import json
 import os
+import sys
 import time
 import uuid
 import threading
@@ -41,8 +40,8 @@ import requests
 from kafka import KafkaAdminClient, KafkaConsumer, KafkaProducer
 from kafka.structs import TopicPartition
 
-KAFKA_BROKER = os.environ["KAFKA_BROKER"]
-SLACK_WEBHOOK_URL = os.environ["SLACK_WEBHOOK_URL"]
+KAFKA_BROKER = os.environ.get("KAFKA_BOOTSTRAP_SERVERS") or os.environ.get("KAFKA_BROKER", "kafka:29092")
+SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL", "")
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "60"))
 LAG_THRESHOLD = int(os.environ.get("LAG_THRESHOLD", "100"))
 HEARTBEAT_SLA_SECONDS = int(os.environ.get("HEARTBEAT_SLA_SECONDS", "30"))
@@ -52,10 +51,36 @@ HEARTBEAT_ACK_TOPIC = os.environ.get("HEARTBEAT_ACK_TOPIC", "pipeline-heartbeat-
 # Comma-separated "topic:group" pairs, e.g.
 #   "raw-alerts:normalizer-group,normalized-events:enricher-group,enriched-events:detection-engine-group,incidents:notification-group,incidents:learning-group,failed-events:dlq-monitor-group"
 TOPIC_GROUP_PAIRS = [
-    tuple(pair.split(":")) for pair in os.environ["TOPIC_GROUP_PAIRS"].split(",") if pair
+    tuple(pair.split(":")) for pair in os.environ.get(
+        "TOPIC_GROUP_PAIRS",
+        "raw-alerts:normalizer-group,normalized-events:enricher-group,"
+        "enriched-events:detection-engine-group,enriched-events:es-writer-group,"
+        "incidents:protego-orchestrator,failed-events:dlq-handler-group",
+    ).split(",") if pair
 ]
 
 _last_slack_alert = {}
+
+# Latest results, published to Redis `pipeline:status` for the dashboard
+STATUS = {"lag": {}, "heartbeat": None}
+REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
+REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+try:
+    import redis as _redis
+    redis_client = _redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True,
+                                socket_connect_timeout=3, socket_timeout=3)
+except Exception:  # redis is optional for this service
+    redis_client = None
+
+
+def publish_status():
+    if redis_client is None:
+        return
+    try:
+        STATUS["checked_at"] = datetime.now(timezone.utc).isoformat()
+        redis_client.setex("pipeline:status", max(CHECK_INTERVAL * 3, 120), json.dumps(STATUS))
+    except Exception as e:
+        print(f"[PIPELINE-MONITOR] could not publish status to Redis: {e}")
 SLACK_DEDUPE_SECONDS = int(os.environ.get("SLACK_DEDUPE_SECONDS", "300"))
 
 
@@ -65,6 +90,9 @@ def alert_slack(key: str, message: str):
     if now - _last_slack_alert.get(key, 0) < SLACK_DEDUPE_SECONDS:
         return
     _last_slack_alert[key] = now
+    print(f"[PIPELINE-MONITOR] ALERT {message}")
+    if not SLACK_WEBHOOK_URL:
+        return
     try:
         requests.post(SLACK_WEBHOOK_URL, json={"text": message}, timeout=5)
     except requests.exceptions.RequestException as e:
@@ -103,6 +131,7 @@ def check_lag():
                     total_lag += max(0, end - committed_offset)
 
                 key = f"lag:{topic}:{group}"
+                STATUS["lag"][f"{topic}:{group}"] = total_lag
                 if total_lag > LAG_THRESHOLD:
                     alert_slack(
                         key,
@@ -126,48 +155,58 @@ def check_lag():
 
 def heartbeat_check():
     marker_id = str(uuid.uuid4())
-    sent_at = time.time()
 
-    producer = KafkaProducer(
-        bootstrap_servers=KAFKA_BROKER,
-        value_serializer=lambda v: json.dumps(v).encode("utf-8"),
-    )
-    try:
-        producer.send(
-            HEARTBEAT_SOURCE_TOPIC,
-            {
-                "event_type": "pipeline_heartbeat",
-                "heartbeat_id": marker_id,
-                "sent_at": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-        producer.flush(timeout=5)
-    finally:
-        producer.close()
-
+    # Subscribe BEFORE sending: with auto_offset_reset=latest, a consumer
+    # that joins after the ack was produced never sees it.
     consumer = KafkaConsumer(
         HEARTBEAT_ACK_TOPIC,
         bootstrap_servers=KAFKA_BROKER,
         auto_offset_reset="latest",
-        consumer_timeout_ms=HEARTBEAT_SLA_SECONDS * 1000,
         value_deserializer=lambda v: json.loads(v.decode("utf-8")),
-        group_id=None,  # ephemeral — we want to see new messages from "now", not resume a group
+        group_id=None,
     )
-
     found = False
+    sent_at = time.time()
     try:
+        assign_deadline = time.time() + 15
+        while not consumer.assignment() and time.time() < assign_deadline:
+            consumer.poll(timeout_ms=500)
+        for tp in consumer.assignment():
+            consumer.seek_to_end(tp)
+            consumer.position(tp)
+
+        producer = KafkaProducer(
+            bootstrap_servers=KAFKA_BROKER,
+            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+        )
+        try:
+            sent_at = time.time()
+            producer.send(
+                HEARTBEAT_SOURCE_TOPIC,
+                {
+                    "event_type": "pipeline_heartbeat",
+                    "heartbeat_id": marker_id,
+                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            producer.flush(timeout=5)
+        finally:
+            producer.close()
+
         deadline = sent_at + HEARTBEAT_SLA_SECONDS
-        for msg in consumer:
-            if msg.value.get("heartbeat_id") == marker_id:
-                found = True
-                break
-            if time.time() > deadline:
-                break
+        while not found and time.time() < deadline:
+            batches = consumer.poll(timeout_ms=1000)
+            for records in batches.values():
+                if any((r.value or {}).get("heartbeat_id") == marker_id for r in records):
+                    found = True
+                    break
     finally:
         consumer.close()
 
     elapsed = time.time() - sent_at
     key = "heartbeat"
+    STATUS["heartbeat"] = {"ok": found, "latency_seconds": round(elapsed, 2),
+                           "sla_seconds": HEARTBEAT_SLA_SECONDS}
 
     if not found:
         alert_slack(
@@ -198,6 +237,9 @@ def main_loop():
             heartbeat_check()
         except Exception as e:
             print(f"[PIPELINE-MONITOR] heartbeat check crashed: {e}")
+            STATUS["heartbeat"] = {"ok": False, "error": str(e)}
+
+        publish_status()
 
         time.sleep(CHECK_INTERVAL)
 

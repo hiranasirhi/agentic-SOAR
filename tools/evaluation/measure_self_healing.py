@@ -6,7 +6,7 @@ recovery). Nothing needs to change in the Watchdog itself.
 
 This script:
   1. Deliberately kills a specialist agent container (controlled failure
-     injection) via SSH to the agents host.
+     injection) through the local Docker socket.
   2. Waits for the Watchdog to detect + restart + confirm recovery on its
      own (no polling of the agent directly — that would just re-implement
      the Watchdog's own logic here).
@@ -21,54 +21,33 @@ Usage:
 import argparse
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 
-import paramiko
+import docker
 import psycopg2
 import psycopg2.extras
 
-AGENTS_HOST = os.environ["AGENTS_HOST"]          # Tailscale IP of the agents host
-AGENTS_SSH_USER = os.environ.get("AGENTS_SSH_USER", "atomicred")
-SSH_KEY_PATH = os.environ["SSH_KEY_PATH"]
-SSH_PORT = int(os.environ.get("SSH_PORT", "22"))
-PG_DSN = os.environ["POSTGRES_DSN"]
+PG_DSN = os.environ.get("POSTGRES_DSN") or (
+    f"host={os.environ.get('POSTGRES_HOST', 'postgres')} port={os.environ.get('POSTGRES_PORT', '5432')} "
+    f"dbname={os.environ.get('POSTGRES_DB', 'soar_db')} user={os.environ.get('POSTGRES_USER', 'soar_user')} "
+    f"password={os.environ.get('POSTGRES_PASSWORD', '')}"
+)
+CONTAINER_PREFIX = os.environ.get("WATCHDOG_CONTAINER_PREFIX", "protego-")
+AGENT_CONTAINERS = {a: f"{CONTAINER_PREFIX}{a}" for a in
+                    ["triage", "investigation", "response", "containment", "notification", "learning"]}
+AGENT_CONTAINERS["orchestrator"] = f"{CONTAINER_PREFIX}orchestrator"
 
-# Container names on the agents host — confirm exact names match your compose file.
-AGENT_CONTAINERS = {
-    "triage": "protego-triage",
-    "investigation": "protego-investigation",
-    "response": "protego-response",
-    "containment": "protego-containment",
-    "notification": "protego-notification",
-    "learning": "protego-learning",
-}
-
-# Give the Watchdog enough time to: notice the missed heartbeats (TTL expiry),
-# hit its cooldown/restart logic, restart over SSH, and confirm recovery.
-# Comfortably above (heartbeat_ttl + restart_cooldown + recovery_wait) —
-# adjust to match your actual constants.py values.
+# heartbeat TTL (30s) + watchdog poll (10s) + restart + recovery wait (60s)
 WAIT_FOR_WATCHDOG_SECONDS = int(os.environ.get("WAIT_FOR_WATCHDOG_SECONDS", "180"))
+COOLDOWN_BETWEEN_RUNS = int(os.environ.get("SELF_HEAL_COOLDOWN_SECONDS", "75"))
 
-
-def _ssh_run(host, user, command, timeout=30):
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    try:
-        client.connect(hostname=host, username=user, key_filename=SSH_KEY_PATH,
-                        port=SSH_PORT, timeout=timeout)
-        stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
-        exit_status = stdout.channel.recv_exit_status()
-        return exit_status, stdout.read().decode(), stderr.read().decode()
-    finally:
-        client.close()
+_docker = docker.from_env()
 
 
 def kill_agent(agent_name: str):
     container = AGENT_CONTAINERS[agent_name]
-    print(f"[SELF-HEAL-TEST] killing {container} on {AGENTS_HOST} (controlled failure injection)")
-    code, out, err = _ssh_run(AGENTS_HOST, AGENTS_SSH_USER, f"docker kill {container}")
-    if code != 0:
-        raise RuntimeError(f"failed to kill {container}: {err}")
+    print(f"[SELF-HEAL-TEST] docker kill {container} (controlled failure injection)")
+    _docker.containers.get(container).kill()
 
 
 def fetch_latest_healing_event(agent_name: str, after: datetime):
@@ -83,6 +62,7 @@ def fetch_latest_healing_event(agent_name: str, after: datetime):
                     """
                     SELECT * FROM healing_events
                     WHERE agent_name = %s AND recovered_at >= %s
+                      AND event_type IN ('restart', 'restart_failed')
                     ORDER BY recovered_at DESC
                     LIMIT 1
                     """,
@@ -98,7 +78,8 @@ def fetch_latest_healing_event(agent_name: str, after: datetime):
 
 
 def run_single_test(agent_name: str):
-    injected_at = datetime.now(timezone.utc)
+    # healing_events.recovered_at is naive UTC (Postgres NOW() in a UTC container)
+    injected_at = datetime.utcnow()
     kill_agent(agent_name)
 
     event = fetch_latest_healing_event(agent_name, injected_at)
@@ -135,7 +116,7 @@ def main():
             results.append((agent_name, result))
             # cooldown between injections so the Watchdog's own restart cooldown
             # (RESTART_COOLDOWN_SECONDS) doesn't suppress the next kill's restart
-            time.sleep(150)  # must exceed Watchdog's RESTART_COOLDOWN_SECONDS (120s default)
+            time.sleep(COOLDOWN_BETWEEN_RUNS)  # > WATCHDOG_RESTART_COOLDOWN_SECONDS (60s)
             
     print("\n=== SUMMARY ===")
     for agent_name, event in results:

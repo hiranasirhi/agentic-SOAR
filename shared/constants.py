@@ -4,6 +4,9 @@ TOPIC_NORMALIZED = "normalized-events"
 TOPIC_ENRICHED = "enriched-events"
 TOPIC_INCIDENTS = "incidents"
 TOPIC_FAILED = "failed-events"
+# Synthetic liveness markers from pipeline-monitor end up here (never in `incidents`)
+TOPIC_HEARTBEAT_ACK = "pipeline-heartbeat-ack"
+PIPELINE_HEARTBEAT_EVENT_TYPE = "pipeline_heartbeat"
 
 # Redis Key Patterns
 REDIS_AGENT_HEARTBEAT = "agent:{name}:heartbeat"
@@ -17,6 +20,15 @@ AGENT_RESPONSE = "response"
 AGENT_CONTAINMENT = "containment"
 AGENT_NOTIFICATION = "notification"
 AGENT_LEARNING = "learning"
+
+# Agents that receive TaskPlan actions from the Orchestrator
+PLAN_AGENTS = [AGENT_TRIAGE, AGENT_INVESTIGATION, AGENT_RESPONSE,
+               AGENT_CONTAINMENT, AGENT_NOTIFICATION]
+# Every agent that publishes a heartbeat (Learning runs its own loop)
+ALL_AGENTS = PLAN_AGENTS + [AGENT_LEARNING]
+# Agents whose actions are destructive and are held back until a human
+# approves when TaskPlan.approval_required is true
+APPROVAL_GATED_AGENTS = [AGENT_RESPONSE, AGENT_CONTAINMENT]
 
 # Severity Levels
 SEVERITY_LOW = range(1, 4)

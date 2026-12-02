@@ -1,0 +1,180 @@
+# PROTEGO: Agentic SOAR Platform
+
+An autonomous Security Orchestration, Automation and Response platform:
+a Kafka detection pipeline feeds an LLM orchestrator (LangGraph + Qwen2.5
+via Ollama + ChromaDB memory), which plans work for six specialist agents.
+The platform heals itself at two levels (watchdog + verification).
+
+Earlier, the code ran split across three laptops over Tailscale (pipeline /
+agents / orchestrator + VMs). It now runs on **one host** from a single
+`docker-compose.yml`.
+
+## Architecture
+
+```
+ Lab VMs (VirtualBox, host-only network)                     Host (Docker)
+ ┌──────────────────────────────┐
+ │ Wazuh manager + indexer      │──alerts──▶ wazuh-poller ─▶ raw-alerts
+ │ Suricata (via Wazuh agent)   │                              │
+ │ MISP · TheHive · Samba AD    │                          normalizer ─▶ normalized-events
+ │ Linux victim · Windows victim│                              │
+ └──────────────▲───────────────┘                          enricher ─▶ enriched-events ─▶ es-writer ─▶ soar-events (indexer)
+                │ SSH / Wazuh API / LDAP                       │
+                │                                       detection-engine ─▶ incidents
+ ┌──────────────┴───────────────┐                              │
+ │ response · containment       │◀──HTTP poll── orchestrator (FastAPI :8000)
+ │ triage · investigation       │               LangGraph ─ Ollama qwen2.5:14b (host GPU)
+ │ notification · learning      │               ChromaDB memory · Redis checkpoints
+ └──────────────────────────────┘                              │
+   watchdog (docker.sock) · verification (T+0/5/15) · dashboard-api (:8001)
+   Postgres (durable record) · Redis (live state) · dlq-handler · pipeline-monitor
+```
+
+| Layer | Services |
+|---|---|
+| 1 Telemetry | Wazuh, Suricata, MISP, VirusTotal, Samba AD, victim VMs (outside Docker) |
+| 2 Pipeline | `wazuh-poller`, `normalizer`, `enricher`, `detection-engine`, `es-writer`, `dlq-handler`, `pipeline-monitor` |
+| 3 Brain | `orchestrator` |
+| 4 Agents | `triage`, `investigation`, `response`, `containment`, `notification`, `learning` |
+| 5 Self-healing | `watchdog`, `verification`; `dashboard-api` serves the dashboard |
+
+## Quick start
+
+1. **Prerequisites**
+   - Docker Desktop.
+   - [Ollama](https://ollama.com) on the host, then `ollama pull qwen2.5:14b`.
+   - The lab VMs booted on a VirtualBox host-only network.
+2. **Configure**
+   ```powershell
+   copy .env.example .env      # then fill every line marked  <-- SET
+   mkdir secrets
+   # private key whose public half is in authorized_keys on the lab VMs:
+   copy C:\path\to\id_ed25519 secrets\id_ed25519
+   ```
+   - `VM_INVENTORY` lists the VMs the platform may act on. `name` must equal the Wazuh agent name.
+   - On each VM, `VM_SSH_USER` needs passwordless `sudo` for `ufw`, `kill`, `pkill`, `usermod`, `chage` and `passwd`.
+3. **Start**
+   ```powershell
+   .\start.ps1 -Seed          # first run: builds images, seeds ChromaDB
+   .\start.ps1                # later runs
+   .\stop.ps1                 # stop (data kept) | .\stop.ps1 -Wipe for a clean slate
+   ```
+4. **Check**
+   - Orchestrator: http://localhost:8000/docs
+   - Dashboard API: http://localhost:8001/docs
+   - Status of everything: `GET http://localhost:8001/api/status`
+5. **Smoke test without the VMs**
+   - With `pip install kafka-python`, run `python tools\mock_producer.py`. It publishes alerts to `raw-alerts` through `localhost:9092`.
+   - Watch the result with `docker compose logs -f detection-engine orchestrator triage`.
+
+## How an incident flows
+
+1. **Detection.**
+   - `detection-engine` maps the rule to MITRE ATT&CK and scores anomalies with an Isolation Forest.
+   - It correlates kill-chain stages per source IP over 15 minutes and computes `composite_severity`.
+   - It then publishes the incident to `incidents`.
+2. **Planning.**
+   - The orchestrator takes a dedup lock and sets `orchestrator:inflight:{id}`.
+   - It stores `incident:{id}` in Redis and inserts the incident into Postgres.
+   - It runs the LangGraph flow (prepare → fast path or LLM reasoning → validate). The flow is checkpointed in Redis, so a crash resumes mid-reasoning.
+   - If Ollama is unavailable, it falls back to a rule-based plan.
+3. **Safety nets.** Python enforces the required agents for each severity band:
+   - 1-3: triage + notification
+   - 4-5: + investigation
+   - 6-8: + response + containment
+   - 9-10: the same, with approval required
+   Notification always runs last, so it can report the final outcome.
+4. **Dispatch.**
+   - Agents poll `GET /agents/{name}/tasks` and receive one task at a time, once its dependencies have finished.
+   - A failed task immediately cancels the tasks that depend on it (cascade).
+   - Triage and investigation findings (`confirmed_severity`, `ti_confidence`, lateral movement) are merged into the incident, so later agents receive them.
+5. **Human in the loop.**
+   - For severity 9-10, response and containment are held. Slack is notified.
+   - The analyst approves or rejects in the dashboard (`/api/incidents/{id}/approve|reject`).
+   - A rejection, or no decision within `APPROVAL_TIMEOUT_SECONDS`, abandons those actions. Notification still reports the incident.
+6. **Action.**
+   - `response` acts on the victim: UFW block, Wazuh isolation, account disable (AD, or local Linux lock), process kill.
+   - `containment` blocks the attacker on every VM marked `"firewall": true`.
+   - Both write `expected_state` rows.
+7. **Verification.**
+   - `verification` re-checks every change at T+0, T+5 and T+15 minutes.
+   - On the first drift it re-applies the change. On the second it escalates (Slack, `alerts:drift_detected`, `healing_events`).
+8. **Close and learn.**
+   - When every task is finished, the plan is archived and the incident is closed.
+   - `learning` then writes the `metrics` row (MTTD/MTTR) and stores the incident in ChromaDB.
+   - It also writes a post-mortem and rule-tuning recommendations, and marks the incident `learned`.
+
+## Safety rules
+
+| Proposal rule | Implementation |
+|---|---|
+| Never block private IPs | `shared/lab.py: block_policy()`. Private ranges are refused unless `ALLOW_PRIVATE_IP_BLOCKING=true`, which is needed in the lab because the attacker VM is private. `PROTECTED_IPS` and every VM in `VM_INVENTORY` are **never** blockable. |
+| Never disable an account with null TI | Response skips and flags `escalate` when `ti_confidence` is null or < 0.5. |
+| Severity 9-10 needs approval | Orchestrator approval gate; agents re-check `/incidents/{id}/approval_status`. |
+
+An action refused by policy, or one that doesn't apply (for example UFW on a Windows host), is reported as **skipped**, not failed.
+
+## Self-healing
+
+- **Watchdog**
+  - Every 10 s it checks agent heartbeats (`agent:{name}:heartbeat`, 30 s TTL).
+  - A dead container is restarted through the Docker socket and the recovery time is logged to `healing_events`.
+  - Orphaned tasks are requeued.
+  - If the orchestrator goes down, it is restarted and interrupted incidents are resumed from their LangGraph checkpoint (`POST /checkpoints/resume`). The orchestrator also resumes in-flight incidents on startup.
+- **Stale tasks.** The orchestrator itself returns `running` tasks that exceed their lease to `pending`.
+- **Pipeline monitor.** It reports consumer lag and a heartbeat marker's round trip (raw-alerts → … → `pipeline-heartbeat-ack`) to Redis `pipeline:status`.
+
+## Dashboard API (port 8001)
+
+| Panel | Endpoint |
+|---|---|
+| Incident queue | `GET /api/incidents?status=&min_severity=&limit=&offset=` |
+| Incident detail (plan, results, actions, decision log, verification, post-mortem) | `GET /api/incidents/{id}` |
+| Agent health grid | `GET /api/health/agents` |
+| LLM reasoning log | `GET /api/reasoning` |
+| Approvals | `GET /api/approvals/pending`, `POST /api/incidents/{id}/approve`, `POST /api/incidents/{id}/reject` |
+| Mark false positive | `POST /api/incidents/{id}/false_positive` |
+| Healing log / drift | `GET /api/healing/events`, `GET /api/verification/drift` |
+| Metrics | `GET /api/metrics/summary`, `GET /api/metrics/mttd_mttr` |
+| Platform status | `GET /api/status` |
+| DLQ / rule tuning | `GET /api/failed_events`, `GET /api/rule_tuning` |
+
+## Evaluation (proposal §10)
+
+```powershell
+.\tools\run-tools.ps1 -Task build
+.\tools\run-tools.ps1 -Task evaluate-full                 # 12 Atomic Red Team scenarios, LLM orchestrator
+.\tools\run-tools.ps1 -Task evaluate-baseline             # same scenarios, rule-based baseline-dispatcher
+.\tools\run-tools.ps1 -Task metrics -Compare "full-xxxx baseline-yyyy"
+.\tools\run-tools.ps1 -Task self-healing -Agent all       # kill each agent, measure watchdog recovery
+```
+
+The harness switches modes itself:
+- It stops the orchestrator and starts `baseline-dispatcher`, which answers under the same `orchestrator` hostname.
+- It pauses the watchdog's orchestrator check while in baseline mode.
+
+## Repository layout
+
+```
+docker-compose.yml        the whole platform
+.env.example              every setting, documented
+database/init.sql         idempotent schema (re-applied by db-migrate on every start)
+shared/                   settings (env), constants, models, lab inventory + IP policy
+services/<service>/       one folder per container; all images build from the repo root
+scripts/                  ChromaDB seeding + diagnostics
+tools/                    mock producers, evaluation harness, baseline dispatcher
+```
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Orchestrator always uses the "fallback" planner | Ollama isn't reachable. Run `curl http://localhost:11434/api/tags` on the host; `OLLAMA_URL` must be `http://host.docker.internal:11434`. |
+| No incidents | `docker compose logs wazuh-poller`: `WAZUH_INDEXER_URL` and credentials. Then check the normalizer and detection-engine logs. |
+| Response/containment always "skipped" | `VM_INVENTORY` names/IPs, `ALLOW_PRIVATE_IP_BLOCKING`, `secrets/id_ed25519`, sudo rights on the VM. |
+| Verification shows "not verified" | SSH from the container to the VM; `AD_SERVER` for account checks. |
+| Watchdog never restarts anything | Docker Desktop must expose `/var/run/docker.sock` (default on Docker Desktop with WSL2). |
+| Existing database is missing new columns | `docker compose up db-migrate` (it runs automatically on `up`). |
+| `db-migrate` exits 2: `password authentication failed` | The `postgres-data` volume was created with another password. Reset it in place: `docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "ALTER USER \"$POSTGRES_USER\" WITH PASSWORD '"'"'$POSTGRES_PASSWORD'"'"'"'` |
+| Orchestrator logs `model '...' not found` | `ollama pull <OLLAMA_MODEL>`. Until then plans come from the rule-based fallback and Notification writes a template report. |
+| ChromaDB `Nothing found on disk` after seeding | `docker compose restart orchestrator` (`start.ps1 -Seed` does this). |

@@ -20,6 +20,7 @@ from shared.constants import (
 )
 
 from shared.models import AgentResult
+from shared import settings
 
 
 load_dotenv()
@@ -35,26 +36,15 @@ class BaseAgent(ABC):
 
         self.agent_name = agent_name
 
-        self.orchestrator_url = os.getenv(
-            "ORCHESTRATOR_URL",
-            "http://100.82.97.75:8000"
-        )
+        self.orchestrator_url = settings.ORCHESTRATOR_URL.rstrip("/")
 
         # ============================================================
         # REDIS
         # ============================================================
 
         self.redis_client = redis.Redis(
-            host=os.getenv(
-                "REDIS_HOST",
-                "localhost"
-            ),
-            port=int(
-                os.getenv(
-                    "REDIS_PORT",
-                    6379
-                )
-            ),
+            host=settings.REDIS_HOST,
+            port=settings.REDIS_PORT,
             decode_responses=True
         )
 
@@ -62,10 +52,8 @@ class BaseAgent(ABC):
         # POSTGRESQL
         # ============================================================
 
-        self.postgres_dsn = os.getenv(
-            "POSTGRES_DSN",
-            ""
-        )
+        # POSTGRES_DSN if set, otherwise built from POSTGRES_* (shared.settings)
+        self.postgres_dsn = settings.postgres_dsn()
 
         self.postgres_host = os.getenv(
             "POSTGRES_HOST",
@@ -108,7 +96,7 @@ class BaseAgent(ABC):
             AGENT_HEARTBEAT_TTL
         )
 
-        self.poll_interval = 5
+        self.poll_interval = settings.env_int("AGENT_POLL_INTERVAL", default=5)
 
         # Poll-failure tracking. This is the actual fix: previously
         # _poll_for_tasks() swallowed every exception (network drop,
@@ -520,7 +508,8 @@ class BaseAgent(ABC):
                             expected_value={
                                 "action": "block_ip",
                                 "malicious_ip": malicious_ip,
-                                "rule_present": True
+                                "rule_present": True,
+                                "vm_ip": action.get("target_ip", "")
                             }
                         )
 
@@ -541,7 +530,8 @@ class BaseAgent(ABC):
                             target=agent_id,
                             expected_value={
                                 "action": "isolate_host",
-                                "isolated": True
+                                "isolated": True,
+                                "target_vm": action.get("target_vm")
                             }
                         )
 
@@ -563,7 +553,10 @@ class BaseAgent(ABC):
                             expected_value={
                                 "action": "disable_account",
                                 "username": username,
-                                "disabled": True
+                                "disabled": True,
+                                "scope": action.get("scope", "ad"),
+                                "target_vm": action.get("target_vm"),
+                                "target_ip": action.get("target_ip")
                             }
                         )
 
@@ -595,7 +588,8 @@ class BaseAgent(ABC):
                                 "action": "kill_process",
                                 "pid": pid,
                                 "process_name": process_name,
-                                "running": False
+                                "running": False,
+                                "target_ip": action.get("target_ip")
                             }
                         )
 
@@ -609,6 +603,8 @@ class BaseAgent(ABC):
                     "containment_results",
                     []
                 )
+
+                recorded_vms = set()
 
                 for containment in containment_results:
 
@@ -659,6 +655,11 @@ class BaseAgent(ABC):
                                 "vm",
                                 vm_ip
                             )
+
+                            # block + re-apply both list the VM: one row each
+                            if vm_name in recorded_vms:
+                                continue
+                            recorded_vms.add(vm_name)
 
                             self.record_expected_state(
                                 incident_id=incident_id,

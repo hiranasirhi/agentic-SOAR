@@ -7,10 +7,7 @@ load_dotenv()
 urllib3.disable_warnings()
 
 client = OpenSearch(
-    hosts=[{
-        "host": "100.98.120.36",
-        "port": 9200
-    }],
+    hosts=[os.getenv("ELASTICSEARCH_URL", "https://localhost:9200")],
     http_auth=(
         os.getenv("ELASTICSEARCH_USER"),
         os.getenv("ELASTICSEARCH_PASS")

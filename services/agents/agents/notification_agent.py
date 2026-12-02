@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Dict, Any
 
 from langchain_ollama import OllamaLLM
+from shared import settings
 from dotenv import load_dotenv
 
 from shared.constants import AGENT_NOTIFICATION
@@ -42,16 +43,11 @@ class NotificationAgent(BaseAgent):
         # ============================================================
 
         self.llm = OllamaLLM(
-        model=os.getenv(
-        "OLLAMA_MODEL",
-        "qwen2.5:14b"
-    ),
-    base_url=os.getenv(
-        "OLLAMA_URL",
-        "http://localhost:11434"
-    ),
-    temperature=0
-    )
+            model=settings.OLLAMA_MODEL,
+            base_url=settings.OLLAMA_URL,
+            temperature=0,
+            client_kwargs={"timeout": settings.OLLAMA_TIMEOUT_SECONDS},
+        )
 
         print(
             f"[{AGENT_NOTIFICATION}] TheHive: "
@@ -834,12 +830,81 @@ and agent results.
 
             print(
                 f"[{AGENT_NOTIFICATION}] "
-                f"LLM report generation failed: {e}"
+                f"LLM report generation failed: {e} "
+                f"- using template report"
             )
 
-            return (
-                f"Report generation failed: {str(e)}"
+            return self.template_report(
+                incident,
+                all_results,
+                reason=str(e)
             )
+
+    @staticmethod
+    def template_report(
+        incident: Dict[str, Any],
+        all_results: Any,
+        reason: str = ""
+    ) -> str:
+        """Deterministic report used when the LLM is unavailable,
+        so every incident still gets an analyst report."""
+
+        def g(key, default="unknown"):
+            value = incident.get(key)
+            return default if value in (None, "") else value
+
+        lines = [
+            f"# Incident {g('incident_id')} - analyst report (template)",
+            "",
+            "## Executive Summary",
+            f"{g('rule_description', 'Security alert')} "
+            f"(rule {g('rule_id', 'n/a')}), severity "
+            f"{g('composite_severity', g('severity'))}/10, "
+            f"MITRE {g('mitre_technique', 'n/a')} "
+            f"({g('mitre_tactic', 'n/a')}).",
+            "",
+            "## Indicators of Compromise",
+            f"- Source IP: {g('source_ip')}",
+            f"- Destination IP: {g('destination_ip', 'n/a')}",
+            f"- Host: {g('hostname')}",
+            f"- User: {g('username', 'n/a')}",
+            "",
+            "## Agent Actions Taken",
+        ]
+
+        results = all_results
+        if isinstance(results, dict):
+            results = list(results.values())
+
+        for r in results or []:
+            if not isinstance(r, dict):
+                continue
+            status = "success" if r.get("success") else "failed"
+            err = r.get("error_message")
+            lines.append(
+                f"- {r.get('agent_name', r.get('agent', '?'))}: {status}"
+                + (f" ({err})" if err else "")
+            )
+
+        lines += [
+            "",
+            "## Risk Assessment",
+            f"Asset criticality: {g('asset_criticality')}; "
+            f"kill-chain stages: "
+            f"{', '.join(incident.get('kill_chain_stages') or []) or 'n/a'}.",
+            "",
+            "## Recommendations",
+            "- Review the incident in the dashboard and confirm or "
+            "mark it as a false positive.",
+        ]
+
+        if reason:
+            lines += [
+                "",
+                f"_LLM report unavailable: {reason}_",
+            ]
+
+        return "\n".join(lines)
 
     # ================================================================
     # EXECUTE TASK
@@ -940,6 +1005,7 @@ and agent results.
             "slack": slack_result,
             "report_generated": report_success,
             "report_preview": report[:500] if report else "",
+            "analyst_report": report or "",
             "agent_results_count": len(all_results)
         }
 

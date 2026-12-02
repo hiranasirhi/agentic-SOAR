@@ -18,13 +18,14 @@ from shared.constants import (
     AGENT_CONTAINMENT, AGENT_NOTIFICATION, REDIS_AGENT_HEARTBEAT
 )
 from shared.models import TaskPlan
+from shared import settings
 
 load_dotenv()
 
 # Redis client
 redis_client = redis.Redis(
-    host=os.getenv("REDIS_HOST", "100.71.186.0"),
-    port=int(os.getenv("REDIS_PORT", "6379")),
+    host=settings.REDIS_HOST,
+    port=settings.REDIS_PORT,
     decode_responses=True,
     socket_connect_timeout=5,
     socket_timeout=10,
@@ -43,8 +44,8 @@ class CheckpointManager:
 
     def __init__(self):
         self.redis = redis.Redis(
-            host=os.getenv("REDIS_HOST", "localhost"),
-            port=int(os.getenv("REDIS_PORT", "6379")),
+            host=settings.REDIS_HOST,
+            port=settings.REDIS_PORT,
             db=int(os.getenv("REDIS_DB", "0")),
             decode_responses=True,
             socket_connect_timeout=5,
@@ -106,15 +107,8 @@ checkpoint_manager = CheckpointManager()
 # ============================================================
 # LANGGRAPH REDIS CHECKPOINTER
 # ============================================================
-REDIS_HOST = os.getenv(
-    "REDIS_HOST",
-    "100.71.186.0"
-)
-
-REDIS_PORT = os.getenv(
-    "REDIS_PORT",
-    "6379"
-)
+REDIS_HOST = settings.REDIS_HOST
+REDIS_PORT = settings.REDIS_PORT
 
 REDIS_DB = os.getenv(
     "REDIS_DB",
@@ -140,14 +134,18 @@ except Exception as e:
 # ============================================
 # LLM CLIENT
 # ============================================
-LLM_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
+LLM_TIMEOUT_SECONDS = settings.OLLAMA_TIMEOUT_SECONDS
 
 llm = ChatOllama(
-    model=os.getenv("OLLAMA_MODEL", "qwen2.5:7b"),
-    base_url=os.getenv("OLLAMA_URL", "http://localhost:11434"),
+    model=settings.OLLAMA_MODEL,
+    base_url=settings.OLLAMA_URL,
     temperature=0,
-    timeout=LLM_TIMEOUT_SECONDS,
+    # ChatOllama forwards client_kwargs to the underlying httpx client;
+    # a bare timeout= kwarg is not a ChatOllama field.
+    client_kwargs={"timeout": LLM_TIMEOUT_SECONDS},
 )
+print(f"[LLM] Ollama {settings.OLLAMA_URL} model={settings.OLLAMA_MODEL} "
+      f"timeout={LLM_TIMEOUT_SECONDS}s")
 
 # Structured-output wrapper: constrains the model to emit a TaskPlan
 # directly instead of free text we then regex-hunt through. Falls back

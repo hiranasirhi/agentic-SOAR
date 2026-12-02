@@ -1,151 +1,273 @@
-# verification/verification.py
-#
-# ASSUMPTIONS:
-#   1. Response/Containment agents INSERT into an `expected_state`
-#      Postgres table when they act (schema below). This is a
-#      coordination item with whoever builds those agents (Person C) -
-#      until they write to it, this service has nothing to check and
-#      will just log "no records found".
-#   2. VM inventory comes from VM_INVENTORY (env var, JSON).
-#   3. LDAP is stubbed - fill in real ldap3 logic or leave disabled.
+"""
+Verification service (Layer 5 - environment-level self-healing)
+
+The Response and Containment agents write one `expected_state` row per change
+they make to the lab (UFW rule, host isolation, disabled account, killed
+process). This service re-checks every row against the real environment:
+
+    check 1 -> T+0      check 2 -> T+5 min      check 3 -> T+15 min
+    then every VERIFY_RECHECK_SECONDS while the incident is active
+
+On drift:
+    1st failure  -> re-apply the change automatically (reapply_count += 1)
+    2nd failure  -> escalate: Slack alert + Redis `alerts:drift_detected`
+                    + healing_events row; expected_state.escalated = TRUE
+
+first_verified_at / first_ok_at are what the Learning agent uses for MTTR.
+"""
 
 import json
-import os
+import shlex
+import socket
+import sys
 import time
 import traceback
 from datetime import datetime
 
-import paramiko
 import psycopg2
+import psycopg2.extras
 import redis
-from dotenv import load_dotenv
+import requests
 
-load_dotenv()
+sys.stdout.reconfigure(line_buffering=True)
+sys.path.insert(0, "/app")
 
-REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
-REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
-POSTGRES_DSN = os.getenv("POSTGRES_DSN", "dbname=protego user=protego password=protego host=localhost port=5432")
-VERIFY_INTERVAL_SECONDS = int(os.getenv("VERIFY_INTERVAL_SECONDS", "10"))
-VERIFY_LDAP = os.getenv("VERIFY_LDAP", "false").lower() == "true"
-VM_INVENTORY = json.loads(os.getenv("VM_INVENTORY", "[]"))
+from shared import settings
+from shared.lab import find_vm, find_vm_for_target, load_inventory, ssh_exec
+
+VERIFY_INTERVAL_SECONDS = settings.env_int("VERIFY_INTERVAL_SECONDS", default=10)
+VERIFY_GRACE_SECONDS = settings.env_int("VERIFY_GRACE_SECONDS", default=1200)
+VERIFY_RECHECK_SECONDS = settings.env_int("VERIFY_RECHECK_SECONDS", default=300)
+VERIFY_LDAP = settings.env_bool("VERIFY_LDAP", default=bool(settings.env("AD_SERVER")))
+AUTO_REAPPLY = settings.env_bool("VERIFY_AUTO_REAPPLY", default=True)
+MONITOR_VM_NAME = settings.env("MONITOR_VM_NAME", default="")
+SLACK_WEBHOOK_URL = settings.env("SLACK_WEBHOOK_URL", default="")
+
+AD_SERVER = settings.env("AD_SERVER", default="")
+AD_BIND_USER = settings.env("AD_BIND_USER", "AD_USER", default="")
+AD_BIND_PASS = settings.env("AD_BIND_PASS", "AD_PASS", default="")
+AD_BASE_DN = settings.env("AD_BASE_DN", default="dc=lab,dc=local")
+AD_USE_SSL = settings.env_bool("AD_USE_SSL", default=False)
+
 DRIFT_ALERT_CHANNEL = "alerts:drift_detected"
-# How long to keep verifying after the incident closes. Must exceed 15 min
-# so the T+15 check still runs if the plan finishes early.
-VERIFY_GRACE_SECONDS = int(os.getenv("VERIFY_GRACE_SECONDS", "1200"))
-# After the 3 scheduled checks (T+0, T+5, T+15), re-check this often while active.
-VERIFY_RECHECK_SECONDS = int(os.getenv("VERIFY_RECHECK_SECONDS", "300"))
+INVENTORY = load_inventory()
 
 redis_client = redis.Redis(
-    host=REDIS_HOST, port=REDIS_PORT, decode_responses=True,
+    host=settings.REDIS_HOST, port=settings.REDIS_PORT, decode_responses=True,
     socket_connect_timeout=5, socket_timeout=5, retry_on_timeout=True,
 )
 
 
-def _ssh_exec(vm: dict, command: str, timeout: int = 15):
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+def pg():
+    return psycopg2.connect(settings.postgres_dsn())
+
+
+def resolve_vm(target: str, expected: dict):
+    return (find_vm_for_target(INVENTORY, target)
+            or find_vm(INVENTORY, name=expected.get("target_vm"))
+            or find_vm(INVENTORY, host=expected.get("vm_ip") or expected.get("target_ip"))
+            or ({"name": target, "host": expected.get("vm_ip") or expected.get("target_ip")}
+                if (expected.get("vm_ip") or expected.get("target_ip")) else None))
+
+
+# ====================================================================
+# CHECKS  -> {"ok": True | False | None, "reason": str}
+# ====================================================================
+
+def check_ufw_rule(vm, malicious_ip: str) -> dict:
+    if not vm:
+        return {"ok": None, "reason": "VM not in VM_INVENTORY - cannot verify"}
+    ok, output = ssh_exec(vm, "sudo -n ufw status")
+    if not ok:
+        return {"ok": None, "reason": f"SSH/ufw failed: {output.strip()[:200]}"}
+    present = bool(malicious_ip) and malicious_ip in output
+    return {"ok": present, "reason": "rule present" if present else "UFW rule MISSING - drift"}
+
+
+def _reachable(host: str, port: int = 22, timeout: float = 3) -> bool:
     try:
-        client.connect(hostname=vm["host"], username=vm["ssh_user"],
-                        key_filename=vm.get("ssh_key_path"), timeout=timeout)
-        stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
-        exit_status = stdout.channel.recv_exit_status()
-        output = stdout.read().decode() + stderr.read().decode()
-        return exit_status == 0, output
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def check_host_isolation(agent_id: str, expected: dict) -> dict:
+    vm = find_vm(INVENTORY, agent_id=agent_id) or find_vm(INVENTORY, name=expected.get("target_vm"))
+    if not vm:
+        return {"ok": None, "reason": f"agent_id '{agent_id}' not in VM_INVENTORY - no IP to probe"}
+    monitor = find_vm(INVENTORY, name=MONITOR_VM_NAME) if MONITOR_VM_NAME else None
+    if monitor:
+        reachable, _ = ssh_exec(monitor, f"ping -c 2 -W 3 {shlex.quote(vm['host'])}")
+    else:
+        # No monitor VM configured: probe SSH from this container
+        reachable = _reachable(vm["host"])
+    return {"ok": not reachable,
+            "reason": "host unreachable - isolation holds" if not reachable else
+                      "host STILL REACHABLE - isolation drift"}
+
+
+def check_process_killed(vm, pid, process_name: str) -> dict:
+    if not vm:
+        return {"ok": None, "reason": "VM not in VM_INVENTORY - cannot verify"}
+    if vm.get("os") == "windows":
+        cmd = f'tasklist /FI "PID eq {pid}"' if pid else f'tasklist /FI "IMAGENAME eq {process_name}"'
+        _, out = ssh_exec(vm, cmd)
+        running = (str(pid) in out) if pid else (process_name.lower() in out.lower())
+    else:
+        cmd = f"ps -p {int(pid)} -o pid=" if pid and str(pid).isdigit() else f"pgrep -x {shlex.quote(process_name)}"
+        _, out = ssh_exec(vm, cmd)
+        running = out.strip() != ""
+    return {"ok": not running,
+            "reason": "process not running" if not running else "process STILL RUNNING - drift"}
+
+
+def check_account_disabled(username: str, expected: dict) -> dict:
+    if expected.get("scope") == "local":
+        vm = resolve_vm(expected.get("target_vm") or "", expected)
+        if not vm:
+            return {"ok": None, "reason": "local account VM unknown"}
+        _, out = ssh_exec(vm, f"sudo -n passwd -S {shlex.quote(username)}")
+        locked = " L " in f" {out} " or " LK " in f" {out} "
+        return {"ok": locked, "reason": "local account locked" if locked else "local account UNLOCKED - drift"}
+
+    if not (VERIFY_LDAP and AD_SERVER):
+        return {"ok": None, "reason": "LDAP verification disabled (set AD_SERVER / VERIFY_LDAP)"}
+    try:
+        from ldap3 import ALL, Connection, Server
+        from ldap3.utils.conv import escape_filter_chars
+        conn = Connection(Server(AD_SERVER, use_ssl=AD_USE_SSL, get_info=ALL, connect_timeout=5),
+                          user=AD_BIND_USER, password=AD_BIND_PASS, auto_bind=True, receive_timeout=10)
+        conn.search(AD_BASE_DN, f"(sAMAccountName={escape_filter_chars(username)})",
+                    attributes=["userAccountControl"])
+        if not conn.entries:
+            conn.unbind()
+            return {"ok": None, "reason": f"user {username} not found in AD"}
+        disabled = bool(int(conn.entries[0].userAccountControl.value) & 0x0002)
+        conn.unbind()
+        return {"ok": disabled, "reason": "AD account disabled" if disabled else "AD account ENABLED - drift"}
     except Exception as e:
-        return False, str(e)
-    finally:
-        client.close()
+        return {"ok": None, "reason": f"LDAP query failed: {e}"}
 
 
-def _find_vm(vm_name: str):
-    return next((vm for vm in VM_INVENTORY if vm["name"] == vm_name), None)
-
-MONITOR_VM_NAME = os.getenv("MONITOR_VM_NAME", "")
-
-def check_host_isolation(agent_id: str) -> dict:
-    isolated_vm = next((vm for vm in VM_INVENTORY if vm.get("agent_id") == agent_id), None)
-    if not isolated_vm:
-        return {"ok": False, "reason": f"agent_id '{agent_id}' not found in VM_INVENTORY — no known IP to ping"}
-
-    monitor_vm = _find_vm(MONITOR_VM_NAME)
-    if not monitor_vm:
-        return {"ok": False, "reason": f"MONITOR_VM_NAME '{MONITOR_VM_NAME}' not found in VM_INVENTORY"}
-
-    success, output = _ssh_exec(monitor_vm, f"ping -c 2 -W 3 {isolated_vm['host']}")
-    is_isolated = not success  # ping should FAIL if isolation is working
-    return {"ok": is_isolated,
-            "reason": "host unreachable, isolation confirmed" if is_isolated else
-                      "host is STILL REACHABLE - drift detected",
-            "raw_output": output}
-
-def check_ufw_rule(vm_name: str, malicious_ip: str) -> dict:
-    vm = _find_vm(vm_name)
-    if not vm:
-        return {"ok": False, "reason": f"VM '{vm_name}' not in VM_INVENTORY"}
-    success, output = _ssh_exec(vm, "sudo ufw status")
-    if not success:
-        return {"ok": False, "reason": f"SSH/command failed: {output}"}
-    rule_present = bool(malicious_ip) and malicious_ip in output
-    return {"ok": rule_present,
-            "reason": "rule present" if rule_present else "rule MISSING - drift detected",
-            "raw_output": output}
+def run_check(row: dict, expected: dict) -> dict:
+    check_type, target = row["check_type"], row["target"]
+    if check_type == "ufw_rule":
+        return check_ufw_rule(resolve_vm(target, expected), expected.get("malicious_ip", ""))
+    if check_type == "host_isolation":
+        return check_host_isolation(target, expected)
+    if check_type == "account_disabled":
+        return check_account_disabled(target, expected)
+    if check_type == "process_killed":
+        return check_process_killed(resolve_vm(target, expected), expected.get("pid"),
+                                    expected.get("process_name", ""))
+    return {"ok": None, "reason": f"unknown check_type '{check_type}'"}
 
 
-def check_process_killed(vm_name: str, pid, process_name: str) -> dict:
-    vm = _find_vm(vm_name)
-    if not vm:
-        return {"ok": False, "reason": f"VM '{vm_name}' not in VM_INVENTORY"}
-    command = f"ps -p {pid}" if pid else f"pgrep -f '{process_name}'"
-    success, output = _ssh_exec(vm, command)
-    still_running = success  # exit 0 means the process IS still running
-    return {"ok": not still_running,
-            "reason": "process confirmed killed" if not still_running else
-                      "process is STILL RUNNING - drift detected",
-            "raw_output": output}
+# ====================================================================
+# RE-APPLY (first drift)
+# ====================================================================
 
-def check_inter_vm_ping(from_vm_name: str, target_ip: str, expect_reachable: bool) -> dict:
-    vm = _find_vm(from_vm_name)
-    if not vm:
-        return {"ok": False, "reason": f"VM '{from_vm_name}' not in VM_INVENTORY"}
-    success, output = _ssh_exec(vm, f"ping -c 2 -W 3 {target_ip}")
-    matches = (success == expect_reachable)
-    return {"ok": matches,
-            "reason": "matches expected reachability" if matches else
-                      f"expected reachable={expect_reachable}, actual={success} - drift detected",
-            "raw_output": output}
+def reapply(row: dict, expected: dict) -> str:
+    check_type, target = row["check_type"], row["target"]
+    if check_type == "ufw_rule":
+        vm = resolve_vm(target, expected)
+        ip = expected.get("malicious_ip")
+        if vm and ip:
+            ok, out = ssh_exec(vm, f"sudo -n ufw insert 1 deny from {shlex.quote(ip)} to any")
+            return f"ufw rule re-applied on {vm['name']}: {'ok' if ok else out.strip()[:120]}"
+    elif check_type == "process_killed":
+        vm = resolve_vm(target, expected)
+        pid, name = expected.get("pid"), expected.get("process_name")
+        if vm:
+            if vm.get("os") == "windows":
+                cmd = f"taskkill /F /PID {pid}" if pid else f"taskkill /F /IM {name}"
+            else:
+                cmd = (f"sudo -n kill -9 {int(pid)}" if pid and str(pid).isdigit()
+                       else f"sudo -n pkill -9 -x {shlex.quote(name or '')}")
+            ok, out = ssh_exec(vm, cmd)
+            return f"process kill re-applied on {vm['name']}: {'ok' if ok else out.strip()[:120]}"
+    elif check_type == "account_disabled":
+        if expected.get("scope") == "local":
+            vm = resolve_vm(expected.get("target_vm") or "", expected)
+            if vm:
+                u = shlex.quote(target)
+                ok, out = ssh_exec(vm, f"sudo -n usermod -L {u} && sudo -n chage -E 0 {u}")
+                return f"local account re-locked on {vm['name']}: {'ok' if ok else out.strip()[:120]}"
+        elif AD_SERVER:
+            try:
+                from ldap3 import ALL, MODIFY_REPLACE, Connection, Server
+                from ldap3.utils.conv import escape_filter_chars
+                conn = Connection(Server(AD_SERVER, use_ssl=AD_USE_SSL, get_info=ALL, connect_timeout=5),
+                                  user=AD_BIND_USER, password=AD_BIND_PASS, auto_bind=True)
+                conn.search(AD_BASE_DN, f"(sAMAccountName={escape_filter_chars(target)})",
+                            attributes=["userAccountControl", "distinguishedName"])
+                if conn.entries:
+                    e = conn.entries[0]
+                    conn.modify(e.distinguishedName.value, {"userAccountControl": [
+                        (MODIFY_REPLACE, [int(e.userAccountControl.value) | 0x0002])]})
+                    result = conn.result.get("description")
+                    conn.unbind()
+                    return f"AD account re-disabled: {result}"
+                conn.unbind()
+            except Exception as ex:
+                return f"AD re-disable failed: {ex}"
+    return f"no automatic re-apply for {check_type} - escalation only"
 
 
-def check_ldap_account_status(username: str, expected_disabled: bool) -> dict:
-    if not VERIFY_LDAP:
-        return {"ok": None, "reason": "LDAP verification disabled (VERIFY_LDAP=false) - not verified"}
-    # TODO: real ldap3 query once AD details are known.
-    return {"ok": None, "reason": "LDAP check not yet implemented - not verified"}
-
-def fetch_active_expected_states() -> list:
-    """
-    Rows due for a check, for incidents that are still active.
-
-    Active = not closed, OR closed less than VERIFY_GRACE_SECONDS ago.
-    Stopping is based on closed_at only. Status 'learned' must NOT stop
-    verification, because the Learning Agent can finish before T+15.
-
-    Schedule (relative to when the action was recorded):
-      check 1 -> immediately, check 2 -> T+5 min, check 3 -> T+15 min,
-      then every VERIFY_RECHECK_SECONDS while the incident is active.
-    """
-    conn = psycopg2.connect(POSTGRES_DSN)
+def escalate(row: dict, reason: str):
+    msg = (f":rotating_light: PROTEGO verification: drift persists after re-apply\n"
+           f"incident={row['incident_id']} check={row['check_type']} target={row['target']}\n"
+           f"reason: {reason}")
+    print(f"[VERIFICATION] ESCALATE {row['incident_id']} {row['check_type']} {row['target']}")
     try:
-        with conn.cursor() as cur:
+        redis_client.publish(DRIFT_ALERT_CHANNEL, json.dumps({
+            "incident_id": row["incident_id"], "check_type": row["check_type"],
+            "target": row["target"], "reason": reason, "escalated": True,
+            "detected_at": datetime.utcnow().isoformat(),
+        }))
+    except Exception as e:
+        print(f"[VERIFICATION] Redis publish failed: {e}")
+    if SLACK_WEBHOOK_URL:
+        try:
+            requests.post(SLACK_WEBHOOK_URL, json={"text": msg}, timeout=5)
+        except Exception as e:
+            print(f"[VERIFICATION] Slack failed: {e}")
+
+
+def record_healing(row: dict, event_type: str, summary: str):
+    try:
+        conn = pg()
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO healing_events (agent_name, event_type, log_summary) VALUES (%s, %s, %s)",
+                ("verification", event_type, f"{row['incident_id']}: {summary}"[:2000]),
+            )
+        conn.close()
+    except Exception as e:
+        print(f"[VERIFICATION] healing_events insert failed: {e}")
+
+
+# ====================================================================
+# DB
+# ====================================================================
+
+def fetch_due_rows() -> list:
+    """Rows due for a check, for incidents still active (not closed, or
+    closed less than VERIFY_GRACE_SECONDS ago - must exceed 15 min so
+    the T+15 check still runs when the plan finishes early)."""
+    conn = pg()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute("""
-                SELECT es.id, es.incident_id, es.check_type, es.target,
-                       es.expected_value, es.created_at, es.check_count,
-                       i.status AS incident_status
+                SELECT es.*, i.status AS incident_status
                 FROM expected_state es
                 JOIN incidents i ON i.incident_id = es.incident_id
                 WHERE (i.closed_at IS NULL
                        OR i.closed_at > NOW() - (%(grace)s * INTERVAL '1 second'))
+                  AND NOT COALESCE(es.escalated, FALSE)
                   AND NOW() >= CASE
-                        WHEN es.check_count = 0 THEN es.created_at
+                        WHEN COALESCE(es.check_count, 0) = 0 THEN es.created_at
                         WHEN es.check_count = 1 THEN es.created_at + INTERVAL '5 minutes'
                         WHEN es.check_count = 2 THEN es.created_at + INTERVAL '15 minutes'
                         ELSE COALESCE(es.verified_at, es.created_at)
@@ -153,114 +275,96 @@ def fetch_active_expected_states() -> list:
                       END
                 ORDER BY es.created_at
             """, {"grace": VERIFY_GRACE_SECONDS, "recheck": VERIFY_RECHECK_SECONDS})
-            rows = cur.fetchall()
-            columns = [desc[0] for desc in cur.description]
-            return [dict(zip(columns, row)) for row in rows]
+            return [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
 
-def record_verification_result(expected_state_id: int, ok, reason: str):
-    """
-    ok: True (passed), False (drift), or None (could not verify).
-    Uses the database clock (NOW()) so timestamps are comparable with
-    incidents.created_at when computing MTTR.
-    """
-    conn = psycopg2.connect(POSTGRES_DSN)
+
+def record_result(row_id: int, ok, reason: str, reapplied: bool = False, escalated: bool = False):
+    conn = pg()
     try:
-        with conn.cursor() as cur:
+        with conn, conn.cursor() as cur:
             cur.execute("""
                 UPDATE expected_state
                 SET verified_at       = NOW(),
-                    last_check_ok     = %s,
-                    last_check_reason = %s,
-                    check_count       = check_count + 1,
-                    first_verified_at = CASE WHEN %s IS NOT NULL
+                    last_check_ok     = %(ok)s,
+                    last_check_reason = %(reason)s,
+                    check_count       = COALESCE(check_count, 0) + 1,
+                    first_verified_at = CASE WHEN %(ok)s IS NOT NULL
                                              THEN COALESCE(first_verified_at, NOW())
                                              ELSE first_verified_at END,
-                    first_ok_at       = CASE WHEN %s IS TRUE
+                    first_ok_at       = CASE WHEN %(ok)s IS TRUE
                                              THEN COALESCE(first_ok_at, NOW())
-                                             ELSE first_ok_at END
-                WHERE id = %s
-            """, (ok, reason, ok, ok, expected_state_id))
-            conn.commit()
+                                             ELSE first_ok_at END,
+                    reapply_count     = COALESCE(reapply_count, 0) + %(re)s,
+                    escalated         = COALESCE(escalated, FALSE) OR %(esc)s
+                WHERE id = %(id)s
+            """, {"ok": ok, "reason": reason[:2000], "re": 1 if reapplied else 0,
+                  "esc": escalated, "id": row_id})
     finally:
         conn.close()
 
 
-def run_verification_cycle():
+# ====================================================================
+# LOOP
+# ====================================================================
+
+def run_cycle():
     try:
-        expected_states = fetch_active_expected_states()
+        rows = fetch_due_rows()
     except Exception as e:
         print(f"[VERIFICATION] Could not fetch expected_state rows: {e}")
         return
 
-    if not expected_states:
-        return  # quiet: this loop now polls every few seconds
-
-    for row in expected_states:
-        check_type = row["check_type"]
-        target = row["target"]
-        incident_id = row["incident_id"]
-
-        # psycopg2 returns JSONB as a dict already; only parse if it's a string
+    for row in rows:
         ev = row["expected_value"]
-        expected_value = json.loads(ev) if isinstance(ev, str) else (ev or {})
-
+        expected = json.loads(ev) if isinstance(ev, str) else (ev or {})
+        check_no = (row.get("check_count") or 0) + 1
         try:
-            if check_type == "ufw_rule":
-                result = check_ufw_rule(target, expected_value.get("malicious_ip", ""))
-            elif check_type == "host_isolation":
-                result = check_host_isolation(target)
-            elif check_type == "account_disabled":
-                result = check_ldap_account_status(target, expected_value.get("disabled", True))
-            elif check_type == "process_killed":
-                result = check_process_killed(target, expected_value.get("pid"),
-                                              expected_value.get("process_name", ""))
-            else:
-                result = {"ok": None, "reason": f"Unknown check_type '{check_type}' - not verified"}
+            result = run_check(row, expected)
         except Exception as e:
-            result = {"ok": None, "reason": f"check raised an exception: {e}"}
+            result = {"ok": None, "reason": f"check raised: {e}"}
 
-        # Persist the result FIRST. MTTR depends on this write.
-        try:
-            record_verification_result(row["id"], result["ok"], result["reason"])
-        except Exception as e:
-            print(f"[VERIFICATION] Could not record result for expected_state {row['id']}: {e}")
-
-        check_no = row["check_count"] + 1
+        reapplied = escalated = False
+        reason = result["reason"]
         if result["ok"] is False:
-            print(f"[VERIFICATION] DRIFT DETECTED (check #{check_no}): incident={incident_id} "
-                  f"check={check_type} target={target} reason={result['reason']}")
-            try:
-                redis_client.publish(DRIFT_ALERT_CHANNEL, json.dumps({
-                    "incident_id": incident_id, "check_type": check_type, "target": target,
-                    "reason": result["reason"], "detected_at": datetime.now().isoformat(),
-                }))
-            except Exception as e:
-                print(f"[VERIFICATION] Could not publish drift alert: {e}")
+            if AUTO_REAPPLY and (row.get("reapply_count") or 0) == 0:
+                note = reapply(row, expected)
+                reapplied = True
+                reason = f"{reason}; {note}"
+                record_healing(row, "drift_reapplied", f"{row['check_type']} {row['target']}: {note}")
+                print(f"[VERIFICATION] DRIFT (check #{check_no}) {row['incident_id']} "
+                      f"{row['check_type']} {row['target']} -> {note}")
+            else:
+                escalated = True
+                escalate(row, reason)
+                record_healing(row, "drift_escalated", f"{row['check_type']} {row['target']}: {reason}")
         elif result["ok"] is None:
-            print(f"[VERIFICATION] SKIPPED (check #{check_no}): incident={incident_id} "
-                  f"check={check_type} target={target} reason={result['reason']}")
+            print(f"[VERIFICATION] NOT VERIFIED (check #{check_no}) {row['incident_id']} "
+                  f"{row['check_type']} {row['target']}: {reason}")
         else:
-            print(f"[VERIFICATION] OK (check #{check_no}): incident={incident_id} "
-                  f"check={check_type} target={target}")
+            print(f"[VERIFICATION] OK (check #{check_no}) {row['incident_id']} "
+                  f"{row['check_type']} {row['target']}")
 
-
-def run_verification_loop():
-    print(f"Idempotent Verification starting. Poll={VERIFY_INTERVAL_SECONDS}s "
-          f"grace={VERIFY_GRACE_SECONDS}s VMs={len(VM_INVENTORY)}")
-    if not VM_INVENTORY:
-        print("[VERIFICATION] WARNING: VM_INVENTORY is empty - UFW/ping checks will fail.")
-
-    while True:
-        cycle_start = time.time()
         try:
-            run_verification_cycle()
+            record_result(row["id"], result["ok"], reason, reapplied, escalated)
+        except Exception as e:
+            print(f"[VERIFICATION] Could not record result for row {row['id']}: {e}")
+
+
+def main():
+    print(f"[VERIFICATION] starting poll={VERIFY_INTERVAL_SECONDS}s grace={VERIFY_GRACE_SECONDS}s "
+          f"VMs={[vm['name'] for vm in INVENTORY]} ldap={'on' if VERIFY_LDAP and AD_SERVER else 'off'}")
+    if not INVENTORY:
+        print("[VERIFICATION] WARNING: VM_INVENTORY is empty - UFW/process checks cannot run")
+    while True:
+        start = time.time()
+        try:
+            run_cycle()
         except Exception:
-            print("[VERIFICATION] Unhandled error:")
             traceback.print_exc()
-        time.sleep(max(0, VERIFY_INTERVAL_SECONDS - (time.time() - cycle_start)))
+        time.sleep(max(0, VERIFY_INTERVAL_SECONDS - (time.time() - start)))
 
 
 if __name__ == "__main__":
-    run_verification_loop()
+    main()

@@ -12,8 +12,12 @@ import requests
 
 from datetime import datetime, timezone
 
-from langchain_community.llms import Ollama
+from concurrent.futures import ThreadPoolExecutor
+
+from langchain_ollama import OllamaLLM
 from dotenv import load_dotenv
+
+from shared import settings
 
 from shared.constants import (
     AGENT_LEARNING,
@@ -55,33 +59,28 @@ class LearningAgent:
 
         self.agent_name = AGENT_LEARNING
 
-        self.orchestrator_url = os.getenv(
-            "ORCHESTRATOR_URL",
-            "http://localhost:8000"
-        )
+        self.orchestrator_url = settings.ORCHESTRATOR_URL
 
         self.redis_client = redis.Redis(
-            host=os.getenv("REDIS_HOST", "localhost"),
-            port=int(os.getenv("REDIS_PORT", 6379)),
+            host=settings.REDIS_HOST,
+            port=settings.REDIS_PORT,
             decode_responses=True
         )
 
-        self.postgres_dsn = os.getenv("POSTGRES_DSN")
+        self.postgres_dsn = settings.postgres_dsn()
 
-        if not self.postgres_dsn:
-            self.postgres_dsn = (
-                f"dbname={os.getenv('POSTGRES_DB', 'soar_db')} "
-                f"user={os.getenv('POSTGRES_USER', 'soar_user')} "
-                f"password={os.getenv('POSTGRES_PASSWORD', '')} "
-                f"host={os.getenv('POSTGRES_HOST', 'localhost')} "
-                f"port={os.getenv('POSTGRES_PORT', '5432')}"
-            )
-
-        self.llm = Ollama(
-            model=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
-            base_url=os.getenv("OLLAMA_URL", "http://localhost:11434"),
-            temperature=0
+        self.llm = OllamaLLM(
+            model=settings.OLLAMA_MODEL,
+            base_url=settings.OLLAMA_URL,
+            temperature=0,
+            client_kwargs={"timeout": settings.OLLAMA_TIMEOUT_SECONDS},
         )
+
+        # Each incident may wait up to VERIFICATION_WAIT_TIMEOUT for its
+        # first verification, so incidents are learned in parallel.
+        self.pool = ThreadPoolExecutor(max_workers=settings.env_int("LEARNING_WORKERS", default=4))
+        self.in_flight = set()
+        self.in_flight_lock = threading.Lock()
 
         self.running = False
 
@@ -240,6 +239,86 @@ class LearningAgent:
                 )
         finally:
             conn.close()
+
+    # ============================================================
+    # METRICS (MTTD / MTTR) - read by the dashboard and evaluation harness
+    # ============================================================
+
+    def _archived_plan(self, incident_id: str) -> dict:
+        raw = (self.redis_client.get(f"taskplan_archive:{incident_id}")
+               or self.redis_client.get(f"taskplan:{incident_id}"))
+        try:
+            return json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            return {}
+
+    @staticmethod
+    def _parse_ts(value):
+        if value is None or isinstance(value, datetime):
+            return value
+        try:
+            ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return ts.astimezone(timezone.utc).replace(tzinfo=None) if ts.tzinfo else ts
+        except ValueError:
+            return None
+
+    def _record_metrics(self, incident: dict, enriched: dict, agent_actions: list,
+                        first_ok_at, false_positive: bool):
+        """
+        attack_start_time      the alert's own timestamp (normalizer `timestamp`)
+        detection_time         when the Detection Engine published the incident
+        response_start_time    first Response/Containment action (else first action)
+        response_complete_time first verified-OK expected_state, else the last
+                               agent action (incident closed without an
+                               environment change to verify)
+        MTTD = detection - attack start ; MTTR = response complete - detection
+        All timestamps are naive UTC (containers + Postgres run in UTC).
+        """
+        incident_id = incident["incident_id"]
+        detection = self._parse_ts(incident.get("detected_at")) or self._parse_ts(incident.get("created_at"))
+        attack_start = self._parse_ts(enriched.get("timestamp")) or detection
+
+        response_rows = [a for a in agent_actions if a.get("agent_name") in ("response", "containment")]
+        first_rows = response_rows or agent_actions
+        response_start = first_rows[0].get("executed_at") if first_rows else None
+        response_complete = first_ok_at or (agent_actions[-1].get("executed_at") if agent_actions else None)
+
+        mttd = max(0.0, (detection - attack_start).total_seconds()) if detection and attack_start else None
+        mttr = (max(0.0, (response_complete - detection).total_seconds())
+                if response_complete and detection else None)
+
+        plan = self._archived_plan(incident_id)
+        try:
+            conn = self._pg_connect()
+            try:
+                with conn, conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO metrics (incident_id, attack_start_time, detection_time,
+                            response_start_time, response_complete_time, mttd_seconds,
+                            mttr_seconds, false_positive, agent_sequence, llm_reasoning)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (incident_id) DO UPDATE SET
+                            attack_start_time = EXCLUDED.attack_start_time,
+                            detection_time = EXCLUDED.detection_time,
+                            response_start_time = EXCLUDED.response_start_time,
+                            response_complete_time = EXCLUDED.response_complete_time,
+                            mttd_seconds = EXCLUDED.mttd_seconds,
+                            mttr_seconds = EXCLUDED.mttr_seconds,
+                            false_positive = EXCLUDED.false_positive,
+                            agent_sequence = EXCLUDED.agent_sequence,
+                            llm_reasoning = EXCLUDED.llm_reasoning,
+                            recorded_at = NOW()
+                        """,
+                        (incident_id, attack_start, detection, response_start, response_complete,
+                         mttd, mttr, false_positive, plan.get("agent_sequence") or None,
+                         plan.get("reasoning_summary")),
+                    )
+            finally:
+                conn.close()
+            print(f"[learning] metrics {incident_id}: MTTD={mttd}s MTTR={mttr}s FP={false_positive}")
+        except Exception as e:
+            print(f"[learning] Could not write metrics for {incident_id}: {e}")
 
     # ============================================================
     # PERSIST POSTMORTEM (NEW)
@@ -435,7 +514,8 @@ class LearningAgent:
                     )
 
             elif agent_name == "notification":
-                case_id = output.get("thehive_case_id")
+                thehive = output.get("thehive") or {}
+                case_id = output.get("thehive_case_id") or thehive.get("case_number") or thehive.get("case_id")
                 if case_id:
                     parts.append(f"A TheHive case ({case_id}) was created and the SOC team notified.")
 
@@ -467,7 +547,10 @@ class LearningAgent:
 
         return "UNKNOWN"
 
-    def determine_false_positive(self, agent_actions: list) -> bool:
+    def determine_false_positive(self, agent_actions: list, incident: dict = None) -> bool:
+        # Analyst verdict from the dashboard ("mark as false positive") wins
+        if incident and incident.get("false_positive"):
+            return True
         return any(
             row.get("agent_name") == "triage"
             and (row.get("output") or {}).get(
@@ -599,7 +682,9 @@ Keep it under 300 words.
         recommendations = []
         incident_id = incident.get("incident_id")
 
-        plan_data = self.redis_client.get(f"taskplan:{incident_id}")
+        # The orchestrator moves finished plans to taskplan_archive:{id}
+        plan_data = (self.redis_client.get(f"taskplan_archive:{incident_id}")
+                     or self.redis_client.get(f"taskplan:{incident_id}"))
 
         if plan_data:
             try:
@@ -659,7 +744,7 @@ Keep it under 300 words.
         print(f"[learning] Timeline: {behavioral_timeline[:150]}...")
 
         outcome = self.determine_outcome(agent_actions)
-        false_positive = self.determine_false_positive(agent_actions)
+        false_positive = self.determine_false_positive(agent_actions, incident)
 
         self.update_rule_tuning(incident, false_positive)
 
@@ -679,6 +764,9 @@ Keep it under 300 words.
                 f"[learning] MTTR={resolution_minutes}min "
                 f"(first_{'ok' if was_ok else 'verified'}_at={first_ts})"
             )
+
+        self._record_metrics(incident, enriched_incident, agent_actions,
+                             first_ts if was_ok else None, false_positive)
 
         # FIX: -1 sentinel instead of 0. ChromaDB metadata can't hold
         # null, but 0 misleadingly reads as "resolved instantly".
@@ -733,6 +821,15 @@ Keep it under 300 words.
 
         return True
 
+    def _process_safely(self, incident: dict):
+        try:
+            self.process_closed_incident(incident)
+        except Exception as e:
+            print(f"[learning] Error processing {incident.get('incident_id')}: {e}")
+        finally:
+            with self.in_flight_lock:
+                self.in_flight.discard(incident["incident_id"])
+
     # ============================================================
     # RUN
     # ============================================================
@@ -753,7 +850,12 @@ Keep it under 300 words.
 
             try:
                 for incident in self.get_closed_unlearned_incidents():
-                    self.process_closed_incident(incident)
+                    incident_id = incident["incident_id"]
+                    with self.in_flight_lock:
+                        if incident_id in self.in_flight:
+                            continue
+                        self.in_flight.add(incident_id)
+                    self.pool.submit(self._process_safely, incident)
 
             except KeyboardInterrupt:
                 print("\n[learning] Stopping...")
@@ -763,7 +865,7 @@ Keep it under 300 words.
             except Exception as e:
                 print(f"[learning] Error: {e}")
 
-            time.sleep(30)
+            time.sleep(settings.env_int("LEARNING_POLL_SECONDS", default=15))
 
         print("[learning] Stopped")
 

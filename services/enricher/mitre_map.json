@@ -22,5 +22,6 @@
   "integrity": "T1565",
   "persistence": "T1053",
   "scheduled": "T1053",
-  "PAM: Login session opened": "5501"
+  "registry run key": "T1547",
+  "autorun": "T1547"
 }

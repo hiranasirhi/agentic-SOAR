@@ -9,7 +9,6 @@ class TriageAgent(BaseAgent):
 
     def __init__(self):
         super().__init__(AGENT_TRIAGE)
-        self.orchestrator_url = os.getenv("ORCHESTRATOR_URL", "100.82.97.75:8000")
 
     # ============================================
     # SEVERITY CONFIRMATION
@@ -27,7 +26,9 @@ class TriageAgent(BaseAgent):
         - false_positive_discount
         Capped at 10
         """
-        base_score = float(incident.get("severity", 5))
+        # Detection Engine's composite score (rule level + kill-chain +
+        # anomaly) is the starting point; raw rule severity as fallback.
+        base_score = float(incident.get("composite_severity") or incident.get("severity") or 5)
 
         asset = str(incident.get("asset_criticality") or "low").lower()
         asset_modifier = {
@@ -41,7 +42,7 @@ class TriageAgent(BaseAgent):
         user_dept = str(incident.get("user_department", "")).lower()
         user_modifier = 2 if any(word in username + user_dept for word in ["admin", "root", "sudo"]) else 0
 
-        multi_stage_bonus = 1 if incident.get("is_multi_stage", False) else 0
+        multi_stage_bonus = 1 if self._is_multi_stage(incident) else 0
 
         fp_discount = self._check_false_positive_discount(incident)
 
@@ -57,6 +58,10 @@ class TriageAgent(BaseAgent):
         print(f"  = Final: {final_score}")
 
         return round(final_score, 1)
+
+    @staticmethod
+    def _is_multi_stage(incident: dict) -> bool:
+        return bool(incident.get("is_multi_stage")) or len(incident.get("kill_chain_stages") or []) >= 2
 
     def _check_false_positive_discount(self, incident: dict) -> float:
         """
@@ -93,7 +98,7 @@ class TriageAgent(BaseAgent):
 
     def estimate_blast_radius(self, incident: dict) -> dict:
         asset_criticality = str(incident.get("asset_criticality") or "low").lower()
-        is_multi_stage = incident.get("is_multi_stage", False)
+        is_multi_stage = self._is_multi_stage(incident)
         mitre_tactic = str(incident.get("mitre_tactic") or "").lower()
 
         if "lateral" in mitre_tactic or is_multi_stage:
@@ -174,7 +179,7 @@ class TriageAgent(BaseAgent):
                     f"Severity confirmed at {confirmed_severity} "
                     f"(base: {incident_context.get('severity')}, "
                     f"asset: {incident_context.get('asset_criticality')}, "
-                    f"multi-stage: {incident_context.get('is_multi_stage')}). "
+                    f"multi-stage: {self._is_multi_stage(incident_context)}). "
                     f"Blast radius {blast_radius['level']}. "
                     f"Decision: {escalation}."
                 )

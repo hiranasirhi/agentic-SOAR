@@ -1,20 +1,19 @@
+import os
 import redis
 import psycopg2
 import json
 
 r = redis.Redis(
-    host="100.71.186.0",
+    host=os.getenv("REDIS_HOST", "localhost"),
     port=6379,
     decode_responses=True
 )
 
-conn = psycopg2.connect(
-    host="100.71.186.0",
-    port=5432,
-    dbname="soar_db",
-    user="soar_user",
-    password="soar_password123"
-)
+conn = psycopg2.connect(os.getenv("POSTGRES_DSN") or (
+    f"host={os.getenv('POSTGRES_HOST', 'localhost')} port={os.getenv('POSTGRES_PORT', '5432')} "
+    f"dbname={os.getenv('POSTGRES_DB', 'soar_db')} user={os.getenv('POSTGRES_USER', 'soar_user')} "
+    f"password={os.getenv('POSTGRES_PASSWORD', '')}"
+))
 
 cur = conn.cursor()
 

@@ -34,7 +34,11 @@ import mode_control
 from scenarios import SCENARIOS
 from ssh_exec import run_atomic_test
 
-PG_DSN = os.environ["POSTGRES_DSN"]
+PG_DSN = os.environ.get("POSTGRES_DSN") or (
+    f"host={os.environ.get('POSTGRES_HOST', 'postgres')} port={os.environ.get('POSTGRES_PORT', '5432')} "
+    f"dbname={os.environ.get('POSTGRES_DB', 'soar_db')} user={os.environ.get('POSTGRES_USER', 'soar_user')} "
+    f"password={os.environ.get('POSTGRES_PASSWORD', '')}"
+)
 
 # How long to wait for an Incident to appear after firing the attack.
 DETECTION_TIMEOUT_SECONDS = int(os.environ.get("DETECTION_TIMEOUT_SECONDS", "180"))
@@ -48,9 +52,9 @@ POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "5"))
 # completion lives separately in the `metrics` table (see
 # poll_for_response_completion below).
 INCIDENT_POLL_SQL = """
-    SELECT incident_id, mitre_technique, created_at
+    SELECT incident_id, mitre_technique, COALESCE(detected_at, created_at) AS created_at
     FROM incidents
-    WHERE hostname = %s AND created_at >= %s
+    WHERE LOWER(hostname) = LOWER(%s) AND created_at >= %s
     ORDER BY created_at ASC
     LIMIT 1
 """
@@ -117,7 +121,7 @@ def record_run(conn, run_batch_id, mode, scenario, fired_at, incident_row, respo
             # computing it ourselves only if that column is null
             mttr = response_row.get("mttr_seconds")
             if mttr is None:
-                mttr = (response_completed_at - incident_row["created_at"]).total_seconds() / 60.0
+                mttr = (response_completed_at - incident_row["created_at"]).total_seconds()
 
         cur.execute(
             """
@@ -143,7 +147,8 @@ def run_scenario(conn, run_batch_id, mode, scenario):
         os.environ["LINUX_VICTIM_HOSTNAME"] if scenario["environment"] == "linux"
         else os.environ["WINDOWS_VICTIM_HOSTNAME"]
     )
-    fired_at = datetime.now(timezone.utc)
+    # naive UTC - Postgres TIMESTAMP columns hold naive UTC (containers run in UTC)
+    fired_at = datetime.utcnow()
 
     print(f"[HARNESS] [{mode}] firing {scenario['id']} ({scenario['technique']}) on {ssh_host}")
     exec_result = run_atomic_test(ssh_host, scenario["atomic_test"], scenario["environment"])

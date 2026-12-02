@@ -3,7 +3,7 @@ import hashlib
 import os
 import time
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 sys.stdout.reconfigure(line_buffering=True)
 sys.path.insert(0, '/app')
@@ -14,9 +14,8 @@ load_dotenv()
 KAFKA_SERVERS = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'kafka:29092')
 REDIS_HOST = os.getenv('REDIS_HOST', 'redis')
 REDIS_PORT = int(os.getenv('REDIS_PORT', 6379))
-DEDUP_WINDOW = 3600
+DEDUP_WINDOW = int(os.getenv('NORMALIZER_DEDUP_WINDOW', '3600'))
 
-HEARTBEAT_ACK_TOPIC = os.getenv('HEARTBEAT_ACK_TOPIC', 'pipeline-heartbeat-ack')
 
 
 print(f"Starting normalizer...")
@@ -106,18 +105,36 @@ print("Normalizer fully started — listening on raw-alerts topic")
 def detect_source(raw_event):
     if 'rule' in raw_event and 'agent' in raw_event:
         return 'wazuh'
-    elif raw_event.get('event_type') == 'alert':   # was: 'event_type' in raw_event
-        return 'suricata'
-    else:
-        return 'unknown'
-
-def detect_source(raw_event):
-    if 'rule' in raw_event and 'agent' in raw_event:
-        return 'wazuh'
     elif 'event_type' in raw_event:
         return 'suricata'
     else:
         return 'unknown'
+
+def event_timestamp(raw_event):
+    """Use the alert's own timestamp (needed for a correct MTTD); fall back
+    to ingestion time if it is missing or unparseable."""
+    for key in ("timestamp", "@timestamp"):
+        value = raw_event.get(key)
+        if not value:
+            continue
+        try:
+            ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if ts.tzinfo is not None:
+                ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+            return ts.isoformat()
+        except ValueError:
+            continue
+    return datetime.utcnow().isoformat()
+
+
+def wazuh_event_source(raw_event):
+    """Suricata EVE alerts reach us through the Wazuh agent; tag them as
+    suricata so the detection engine treats them as network events."""
+    groups = raw_event.get("rule", {}).get("groups", []) or []
+    if "suricata" in groups or "ids" in groups or raw_event.get("decoder", {}).get("name") == "json"             and raw_event.get("data", {}).get("event_type") == "alert":
+        return "suricata"
+    return "wazuh"
+
 
 def parse_wazuh(raw_event):
     data = raw_event.get("data", {})
@@ -144,24 +161,33 @@ def parse_wazuh(raw_event):
 
     source_port = data.get("src_port") or data.get("srcport")
     destination_port = data.get("dest_port") or data.get("dstport")
+    rule = raw_event.get("rule", {})
 
     return {
         "event_id": str(raw_event.get("id", f"evt-{time.time()}")),
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": event_timestamp(raw_event),
         "source_ip": source_ip,
         "destination_ip": destination_ip,
-        "source_port": int(source_port) if source_port else None,
-        "destination_port": int(destination_port) if destination_port else None,
+        "source_port": _to_int(source_port),
+        "destination_port": _to_int(destination_port),
         "protocol": data.get("proto"),
         "rule_id": str(raw_event.get("rule", {}).get("id", "")),
         "rule_description": raw_event.get("rule", {}).get("description", ""),
         "severity": min(int(raw_event.get("rule", {}).get("level", 1)), 10),
         "hostname": agent.get("name"),
         "username": username,
-        "event_source": "wazuh",
+        "event_source": wazuh_event_source(raw_event),
         "asset_criticality": "medium",
+        "tags": list(rule.get("groups", []) or []),
         "raw_log": raw_event
     }
+
+
+def _to_int(value):
+    try:
+        return int(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
 
 def parse_suricata(raw_event):
     alert = raw_event.get("alert")
@@ -174,7 +200,7 @@ def parse_suricata(raw_event):
 
     return {
         "event_id": str(raw_event.get("flow_id", f"evt-{time.time()}")),
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": event_timestamp(raw_event),
         "source_ip": raw_event.get("src_ip"),
         "destination_ip": raw_event.get("dest_ip"),
         "source_port": raw_event.get("src_port"),
@@ -282,10 +308,15 @@ def normalize(raw_event):
 
 for message in consumer:
     raw_event = message.value
+    if not isinstance(raw_event, dict):
+        # undecodable / non-object payload - already logged by the deserializer
+        continue
     try:
-        # STEP 0 — pipeline liveness marker, never a security event
+        # STEP 0 — pipeline liveness marker, never a security event.
+        # Forwarded hop by hop (normalizer -> enricher -> detection engine,
+        # which acks it) so pipeline-monitor proves the WHOLE pipeline is alive.
         if raw_event.get('event_type') == 'pipeline_heartbeat':
-            producer.send(HEARTBEAT_ACK_TOPIC, raw_event)
+            producer.send('normalized-events', raw_event)
             continue
 
         # ============================================

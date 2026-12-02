@@ -1,4 +1,18 @@
--- Incidents table
+-- ============================================================
+-- PROTEGO Agentic SOAR - PostgreSQL schema
+--
+-- This file is IDEMPOTENT. It runs:
+--   * automatically on first start (docker-entrypoint-initdb.d), and
+--   * on every `docker compose up` via the one-shot `db-migrate` service,
+--     so databases created by older versions get the new columns too.
+-- Only use CREATE ... IF NOT EXISTS / ADD COLUMN IF NOT EXISTS here.
+-- ============================================================
+
+-- ------------------------------------------------------------
+-- Incidents (written by the Orchestrator, closed by it, marked
+-- 'learned' by the Learning Agent)
+-- status: open -> dispatched -> closed -> learned
+-- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS incidents (
     id SERIAL PRIMARY KEY,
     incident_id VARCHAR(255) UNIQUE NOT NULL,
@@ -18,7 +32,20 @@ CREATE TABLE IF NOT EXISTS incidents (
     raw_event JSONB
 );
 
--- Metrics table for MTTD and MTTR tracking
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS rule_id VARCHAR(50);
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS rule_description TEXT;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS detected_at TIMESTAMP;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS learned_at TIMESTAMP;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS approval_required BOOLEAN DEFAULT FALSE;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS approval_status VARCHAR(20);
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS approval_decided_at TIMESTAMP;
+
+CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents (status);
+CREATE INDEX IF NOT EXISTS idx_incidents_created_at ON incidents (created_at);
+
+-- ------------------------------------------------------------
+-- Metrics for MTTD / MTTR (written by the Learning Agent)
+-- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS metrics (
     id SERIAL PRIMARY KEY,
     incident_id VARCHAR(255) REFERENCES incidents(incident_id),
@@ -34,7 +61,11 @@ CREATE TABLE IF NOT EXISTS metrics (
     recorded_at TIMESTAMP DEFAULT NOW()
 );
 
--- Agent actions table
+CREATE UNIQUE INDEX IF NOT EXISTS idx_metrics_incident ON metrics (incident_id);
+
+-- ------------------------------------------------------------
+-- Agent actions (one row per AgentResult, written by the Orchestrator)
+-- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS agent_actions (
     id SERIAL PRIMARY KEY,
     incident_id VARCHAR(255),
@@ -46,7 +77,30 @@ CREATE TABLE IF NOT EXISTS agent_actions (
     executed_at TIMESTAMP DEFAULT NOW()
 );
 
--- False positive patterns table
+ALTER TABLE agent_actions ADD COLUMN IF NOT EXISTS task_id VARCHAR(255);
+CREATE INDEX IF NOT EXISTS idx_agent_actions_incident ON agent_actions (incident_id);
+
+-- ------------------------------------------------------------
+-- LLM decision log / reasoning chains (written by the Orchestrator)
+-- Used for the "LLM vs baseline" qualitative comparison and the
+-- dashboard's reasoning panel.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS decision_logs (
+    id SERIAL PRIMARY KEY,
+    incident_id VARCHAR(255) NOT NULL,
+    planner VARCHAR(50),                 -- llm | fast_path | fallback | resume
+    severity INTEGER,
+    approval_required BOOLEAN,
+    reasoning_summary TEXT,
+    task_plan JSONB,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_decision_logs_incident ON decision_logs (incident_id);
+
+-- ------------------------------------------------------------
+-- False positive patterns + rule tuning (Learning Agent)
+-- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS false_positive_patterns (
     id SERIAL PRIMARY KEY,
     source_ip VARCHAR(50),
@@ -56,7 +110,6 @@ CREATE TABLE IF NOT EXISTS false_positive_patterns (
     last_seen TIMESTAMP DEFAULT NOW()
 );
 
--- Rule tuning recommendations
 CREATE TABLE IF NOT EXISTS rule_tuning (
     id SERIAL PRIMARY KEY,
     rule_id VARCHAR(50),
@@ -65,7 +118,16 @@ CREATE TABLE IF NOT EXISTS rule_tuning (
     created_at TIMESTAMP DEFAULT NOW()
 );
 
--- Self healing events log
+CREATE TABLE IF NOT EXISTS postmortems (
+    id SERIAL PRIMARY KEY,
+    incident_id TEXT UNIQUE NOT NULL,
+    report TEXT,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- ------------------------------------------------------------
+-- Self-healing: platform level (Watchdog)
+-- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS healing_events (
     id SERIAL PRIMARY KEY,
     agent_name VARCHAR(100),
@@ -76,28 +138,57 @@ CREATE TABLE IF NOT EXISTS healing_events (
     recovered_at TIMESTAMP DEFAULT NOW()
 );
 
+-- ------------------------------------------------------------
+-- Self-healing: environment level (Response/Containment agents write,
+-- Verification service checks at T+0, T+5min, T+15min)
+-- check_type: ufw_rule | host_isolation | account_disabled | process_killed
+-- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS expected_state (
     id SERIAL PRIMARY KEY,
     incident_id TEXT NOT NULL,
-    check_type TEXT NOT NULL,          -- 'ufw_rule' | 'inter_vm_ping' | 'ldap_account'
-    target TEXT NOT NULL,              -- VM name or username
-    expected_value JSONB NOT NULL,     -- e.g. {"rule": "deny from 1.2.3.4"}
+    check_type TEXT NOT NULL,
+    target TEXT NOT NULL,
+    expected_value JSONB NOT NULL,
     created_at TIMESTAMP DEFAULT NOW(),
     verified_at TIMESTAMP,
     last_check_ok BOOLEAN,
     last_check_reason TEXT
 );
 
--- Run this once against the existing PostgreSQL instance (same DB as healing_events, expected_state).
--- psql -h <postgres-host> -U <user> -d <db> -f evaluation_schema.sql
+ALTER TABLE expected_state ADD COLUMN IF NOT EXISTS check_count INTEGER DEFAULT 0;
+ALTER TABLE expected_state ADD COLUMN IF NOT EXISTS first_verified_at TIMESTAMP;
+ALTER TABLE expected_state ADD COLUMN IF NOT EXISTS first_ok_at TIMESTAMP;
+ALTER TABLE expected_state ADD COLUMN IF NOT EXISTS reapply_count INTEGER DEFAULT 0;
+ALTER TABLE expected_state ADD COLUMN IF NOT EXISTS escalated BOOLEAN DEFAULT FALSE;
+UPDATE expected_state SET check_count = 0 WHERE check_count IS NULL;
 
+CREATE INDEX IF NOT EXISTS idx_expected_state_incident ON expected_state (incident_id);
+
+-- ------------------------------------------------------------
+-- Dead-letter queue (DLQ handler). Previously these were written
+-- into `incidents` with status='failed', which polluted the incident
+-- queue the dashboard reads.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS failed_events (
+    id SERIAL PRIMARY KEY,
+    kafka_topic TEXT,
+    kafka_partition INTEGER,
+    kafka_offset BIGINT,
+    payload JSONB,
+    received_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE (kafka_topic, kafka_partition, kafka_offset)
+);
+
+-- ------------------------------------------------------------
+-- Evaluation (tools/evaluation, tools/baseline-dispatcher)
+-- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS evaluation_runs (
     id SERIAL PRIMARY KEY,
-    run_batch_id TEXT NOT NULL,          -- groups one full pass (all 12 scenarios, one mode) together
+    run_batch_id TEXT NOT NULL,          -- groups one full pass (all scenarios, one mode)
     mode TEXT NOT NULL,                  -- 'full' | 'baseline'
     scenario_id TEXT NOT NULL,           -- matches scenarios.py SCENARIOS[].id
     environment TEXT NOT NULL,           -- 'linux' | 'windows'
-    expected_technique TEXT NOT NULL,    -- ground truth, e.g. 'T1110'
+    expected_technique TEXT,             -- ground truth, e.g. 'T1110' (NULL for benign runs)
     attack_fired_at TIMESTAMP NOT NULL,
     incident_id TEXT,
     incident_detected_at TIMESTAMP,
@@ -105,11 +196,12 @@ CREATE TABLE IF NOT EXISTS evaluation_runs (
     mttd_seconds FLOAT,
     response_completed_at TIMESTAMP,
     mttr_seconds FLOAT,
-    outcome TEXT NOT NULL,               -- 'detected' | 'missed' | 'wrong_technique' | 'error'
+    outcome TEXT NOT NULL,               -- 'detected' | 'missed' | 'wrong_technique' | 'false_positive' | 'error'
     raw_result JSONB,
     created_at TIMESTAMP DEFAULT NOW()
 );
 
+ALTER TABLE evaluation_runs ALTER COLUMN expected_technique DROP NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_eval_runs_batch ON evaluation_runs (run_batch_id);
 CREATE INDEX IF NOT EXISTS idx_eval_runs_mode ON evaluation_runs (mode);
 
@@ -120,24 +212,4 @@ CREATE TABLE IF NOT EXISTS baseline_dispatch_log (
     agent TEXT NOT NULL,
     action TEXT NOT NULL,
     dispatched_at TIMESTAMP DEFAULT NOW()
-);
-
--- NOTE: healing_events already exists (created by the Watchdog component) with this shape —
--- included here ONLY as a reference so measure_self_healing.py's query makes sense.
--- Do NOT re-run this if it already exists; IF NOT EXISTS makes it a no-op either way.
-CREATE TABLE IF NOT EXISTS healing_events (
-    id SERIAL PRIMARY KEY,
-    agent_name VARCHAR(100),
-    event_type VARCHAR(100),
-    docker_exit_code INTEGER,
-    log_summary TEXT,
-    recovery_time_seconds FLOAT,
-    recovered_at TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS postmortems (
-    id SERIAL PRIMARY KEY,
-    incident_id TEXT UNIQUE NOT NULL,
-    report TEXT,
-    created_at TIMESTAMP DEFAULT NOW()
 );

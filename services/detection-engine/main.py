@@ -20,6 +20,8 @@ KAFKA_SERVERS = os.getenv(
     "kafka:29092"
 )
 
+MODEL_PATH = os.getenv("ISOLATION_FOREST_PATH", "/app/isolation_forest.pkl")
+
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
@@ -136,10 +138,18 @@ r = redis.Redis(
 # ---------------------------------------------------
 
 
+def _safe_json(message):
+    try:
+        return json.loads(message.decode("utf-8")) if message else None
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        print(f"Invalid Kafka message dropped: {e}")
+        return None
+
+
 consumer = KafkaConsumer(
     "enriched-events",
     bootstrap_servers=KAFKA_SERVERS,
-    value_deserializer=lambda m: json.loads(m.decode("utf-8")),
+    value_deserializer=_safe_json,
     group_id="detection-engine-group",
     auto_offset_reset="earliest"
 )
@@ -173,9 +183,26 @@ with open("/app/mitre_rules.json") as f:
 # ---------------------------------------------------
 
 
-anomaly_bundle = joblib.load(
-    "/app/isolation_forest.pkl"
-)
+def _load_anomaly_bundle():
+    """Load the trained bundle; if it is missing or unreadable (it is not
+    committed to git), train the synthetic baseline instead of crashing."""
+    try:
+        bundle = joblib.load(MODEL_PATH)
+        print(f"Isolation Forest loaded from {MODEL_PATH} "
+              f"({len(bundle['features'])} features)")
+        return bundle
+    except Exception as e:
+        print(f"Could not load {MODEL_PATH} ({e}) - training synthetic baseline")
+        from train_model import train_bundle
+        bundle = train_bundle()
+        try:
+            joblib.dump(bundle, MODEL_PATH)
+        except Exception:
+            pass
+        return bundle
+
+
+anomaly_bundle = _load_anomaly_bundle()
 
 
 iso_model = anomaly_bundle["model"]
@@ -665,6 +692,16 @@ print(
 for message in consumer:
 
     event = message.value
+
+    if not isinstance(event, dict):
+        continue
+
+    # Pipeline liveness marker from pipeline-monitor: this is the last hop.
+    # Ack it on a dedicated topic - never run detection on it and never
+    # publish it to `incidents`.
+    if event.get("event_type") == "pipeline_heartbeat":
+        producer.send("pipeline-heartbeat-ack", event)
+        continue
 
     try:
 

@@ -1,63 +1,64 @@
-# tools/run-tools.ps1 — run manually when doing an evaluation pass or one-time setup.
-# NOT part of daily startup (see start.ps1 for that).
+# tools/run-tools.ps1 - evaluation and one-time setup tasks (not daily startup; see start.ps1)
+#
+#   .\tools\run-tools.ps1 -Task evaluate-full       # 12 scenarios through the LLM orchestrator
+#   .\tools\run-tools.ps1 -Task evaluate-baseline   # same scenarios through the rule-based dispatcher
+#   .\tools\run-tools.ps1 -Task metrics             # precision / recall / F1 + MTTD / MTTR per mode
+#   .\tools\run-tools.ps1 -Task self-healing        # kill each agent, measure watchdog recovery time
+#   .\tools\run-tools.ps1 -Task mode-full           # make sure the orchestrator (not baseline) is live
+#
+# harness.py switches modes itself (mode_control.py) through the Docker socket,
+# so no manual orchestrator/baseline juggling is needed.
 
 param(
     [Parameter(Mandatory=$true)]
-    [ValidateSet("es-init", "baseline-up", "baseline-down", "evaluate-full", "evaluate-baseline", "metrics", "self-healing")]
-    [string]$Task
+    [ValidateSet("es-init", "build", "evaluate-full", "evaluate-baseline", "metrics", "self-healing", "mode-full", "mode-baseline")]
+    [string]$Task,
+    [string]$Scenarios = "all",
+    [string]$Agent = "all",
+    [int]$Repeats = 1,
+    [string]$Batch = "",          # metrics: one run_batch_id
+    [string]$Compare = ""         # metrics: "<full_batch_id> <baseline_batch_id>"
 )
 
-Set-Location $PSScriptRoot\..   # run from project root so compose file paths resolve
+Set-Location $PSScriptRoot\..
 
 switch ($Task) {
     "es-init" {
-        Write-Host "Applying Elasticsearch ILM policies..." -ForegroundColor Green
         docker compose --profile tools run --rm es-init
     }
-    "baseline-up" {
-        Write-Host "Starting baseline-dispatcher for evaluation..." -ForegroundColor Green
-        docker compose --profile tools up -d baseline-dispatcher
-    }
-    "baseline-down" {
-        Write-Host "Stopping baseline-dispatcher..." -ForegroundColor Yellow
-        docker compose --profile tools stop baseline-dispatcher
-        docker compose --profile tools rm -f baseline-dispatcher
+    "build" {
+        docker compose --profile tools build evaluation baseline-dispatcher
+        # create (not start) the baseline container so mode_control can start/stop it
+        docker compose --profile tools up --no-start baseline-dispatcher
     }
     "evaluate-full" {
-        Write-Host "Running evaluation — FULL SYSTEM mode..." -ForegroundColor Green
-        docker compose --profile tools run --rm evaluation python run_evaluation.py --mode full
+        docker compose --profile tools up --no-start baseline-dispatcher
+        docker compose --profile tools run --rm evaluation python harness.py --mode full --scenarios $Scenarios
     }
     "evaluate-baseline" {
-        Write-Host "Running evaluation — BASELINE mode..." -ForegroundColor Green
-        Write-Host "(make sure baseline-dispatcher is up and orchestrator is pointed at it first)" -ForegroundColor Yellow
-        docker compose --profile tools run --rm evaluation python run_evaluation.py --mode baseline
+        docker compose --profile tools up --no-start baseline-dispatcher
+        docker compose --profile tools run --rm evaluation python harness.py --mode baseline --scenarios $Scenarios
+        Write-Host "Switching back to full mode..." -ForegroundColor Yellow
+        docker compose --profile tools run --rm evaluation python mode_control.py full
     }
     "metrics" {
-        Write-Host "Computing Precision/Recall/F1..." -ForegroundColor Green
-        docker compose --profile tools run --rm evaluation python compute_metrics.py
+        if ($Compare) {
+            $ids = $Compare.Split(" ")
+            docker compose --profile tools run --rm evaluation python compute_metrics.py --compare $ids[0] $ids[1]
+        } else {
+            docker compose --profile tools run --rm evaluation python compute_metrics.py --run-batch-id $Batch
+        }
     }
     "self-healing" {
-        Write-Host "Running self-healing recovery measurement..." -ForegroundColor Green
-        docker compose --profile tools run --rm evaluation python measure_self_healing.py
+        docker compose --profile tools run --rm evaluation python measure_self_healing.py --agent $Agent --repeats $Repeats
+    }
+    "mode-full" {
+        docker compose --profile tools run --rm evaluation python mode_control.py full
+    }
+    "mode-baseline" {
+        docker compose --profile tools up --no-start baseline-dispatcher
+        docker compose --profile tools run --rm evaluation python mode_control.py baseline
     }
 }
 
 Write-Host "`nDone." -ForegroundColor Green
-
-
-
-# # one-time, whenever ES policies need (re)applying:
-# .\tools\run-tools.ps1 -Task es-init
-
-# # full-system pass:
-# .\tools\run-tools.ps1 -Task evaluate-full
-
-# # baseline pass — this is the one with a real sequencing dependency:
-# .\tools\run-tools.ps1 -Task baseline-up
-# # ...manually confirm/redirect orchestrator traffic to baseline-dispatcher here...
-# .\tools\run-tools.ps1 -Task evaluate-baseline
-# .\tools\run-tools.ps1 -Task baseline-down
-
-# # after both passes:
-# .\tools\run-tools.ps1 -Task metrics
-# .\tools\run-tools.ps1 -Task self-healing
