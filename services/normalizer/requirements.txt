@@ -1,4 +1,4 @@
-kafka-python
-redis
-pydantic
-python-dotenv
+kafka-python==2.0.6
+redis>=5.0
+pydantic>=2.0
+python-dotenv>=1.0

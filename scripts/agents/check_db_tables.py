@@ -6,12 +6,11 @@ import os
 from dotenv import load_dotenv
 load_dotenv()
 
-DATABASE_URL = os.getenv("POSTGRES_HOST", "")
-
-if not DATABASE_URL:
-    print("ERROR: DATABASE_URL not in .env")
-    print("Ask Person A for the PostgreSQL connection string")
-    exit(1)
+DATABASE_URL = os.getenv("POSTGRES_DSN") or (
+    f"host={os.getenv('POSTGRES_HOST', 'localhost')} port={os.getenv('POSTGRES_PORT', '5432')} "
+    f"dbname={os.getenv('POSTGRES_DB', 'soar_db')} user={os.getenv('POSTGRES_USER', 'soar_user')} "
+    f"password={os.getenv('POSTGRES_PASSWORD', '')}"
+)
 
 try:
     conn = psycopg2.connect(DATABASE_URL)

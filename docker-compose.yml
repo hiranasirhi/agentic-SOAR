@@ -1,7 +1,65 @@
-version: '3.8'
+# =====================================================================
+# PROTEGO - Agentic SOAR platform, single-host deployment
+#
+#   .\start.ps1          (or: docker compose up -d --build)
+#
+# Everything below runs on ONE Docker host. The lab VMs (Wazuh manager +
+# indexer, MISP, TheHive, Samba AD, Linux/Windows victims) stay in
+# VirtualBox on the same machine and are reached by their host-only IPs,
+# configured in .env. Ollama runs on the host (GPU) and is reached through
+# host.docker.internal; `--profile ollama` runs it in a container instead.
+#
+# Layer 2  pipeline : wazuh-poller -> normalizer -> enricher -> detection-engine
+#                     es-writer, dlq-handler, pipeline-monitor
+# Layer 3  brain    : orchestrator (FastAPI + LangGraph + ChromaDB + Ollama)
+# Layer 4  agents   : triage, investigation, response, containment,
+#                     notification, learning
+# Layer 5  healing  : watchdog, verification ; dashboard-api (port 8001)
+# =====================================================================
+
+name: protego
+
+x-app-env: &app-env
+  # Container-network endpoints. These override whatever .env says, so
+  # .env can keep localhost values for scripts run on the host.
+  KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DSN: "host=postgres port=5432 dbname=${POSTGRES_DB:-soar_db} user=${POSTGRES_USER:-soar_user} password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+  ORCHESTRATOR_URL: http://orchestrator:8000
+  OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+  TZ: UTC
+
+x-app: &app
+  env_file: .env
+  restart: unless-stopped
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+x-agent: &agent
+  <<: *app
+  build:
+    context: .
+    dockerfile: services/agents/Dockerfile
+  image: protego-agents:latest
+  environment:
+    <<: *app-env
+  volumes:
+    - ./secrets:/app/ssh:ro
+  depends_on:
+    orchestrator:
+      condition: service_healthy
 
 services:
 
+  # -------------------------------------------------------------------
+  # Infrastructure
+  # -------------------------------------------------------------------
   zookeeper:
     image: confluentinc/cp-zookeeper:7.4.0
     container_name: zookeeper
@@ -11,9 +69,9 @@ services:
       ZOOKEEPER_LOG4J_ROOT_LOGLEVEL: WARN
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "bash", "-c", "cub zk-ready localhost:2181 10 2>/dev/null && echo healthy || exit 1"]
+      test: ["CMD-SHELL", "cub zk-ready localhost:2181 10 >/dev/null 2>&1"]
       interval: 15s
-      timeout: 10s
+      timeout: 15s
       retries: 10
       start_period: 20s
 
@@ -30,17 +88,23 @@ services:
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
       KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://100.71.186.0:9092
+      # EXTERNAL is for tools run on the host (tools/mock_producer.py etc.)
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:9092
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_LOG_RETENTION_HOURS: 168
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_LOG4J_ROOT_LOGLEVEL: WARN
+    # No data volume on purpose: Zookeeper is ephemeral too, and a Kafka log
+    # dir that outlives its Zookeeper fails with InconsistentClusterIdException.
+    # Durable state lives in Postgres / Redis; kafka-init recreates topics.
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "bash", "-c", "kafka-topics --bootstrap-server kafka:29092 --list > /dev/null 2>&1"]
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka:29092 --list >/dev/null 2>&1"]
       interval: 15s
-      timeout: 10s
+      timeout: 15s
       retries: 10
       start_period: 40s
 
@@ -50,32 +114,28 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-    entrypoint: "/bin/bash"
+    entrypoint: ["/bin/bash", "-c"]
     command:
-      - "-c"
       - |
-        sleep 20
-        kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic raw-alerts --partitions 1 --replication-factor 1
-        kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic normalized-events --partitions 1 --replication-factor 1
-        kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic enriched-events --partitions 1 --replication-factor 1
-        kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic incidents --partitions 1 --replication-factor 1
-        kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic failed-events --partitions 1 --replication-factor 1
-        echo "All topics:"
+        for t in raw-alerts normalized-events enriched-events incidents failed-events pipeline-heartbeat-ack; do
+          kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic $$t --partitions 1 --replication-factor 1
+        done
         kafka-topics --list --bootstrap-server kafka:29092
     restart: "no"
 
   redis:
-    image: redis/redis-stack-server:latest
+    # redis-stack: the LangGraph RedisSaver checkpointer needs RedisJSON + RediSearch
+    image: redis/redis-stack-server:7.4.0-v3
     container_name: redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     environment:
-      - REDIS_ARGS=--appendonly yes
+      REDIS_ARGS: "--appendonly yes"
     volumes:
       - redis-data:/data
     restart: unless-stopped
     healthcheck:
-      test: redis-cli ping
+      test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -84,174 +144,292 @@ services:
     image: postgres:15-alpine
     container_name: postgres
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-soar_db}
+      POSTGRES_USER: ${POSTGRES_USER:-soar_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     restart: unless-stopped
     healthcheck:
-      test: pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  normalizer:
-    build:
-      context: ./services/normalizer
-      dockerfile: Dockerfile
-    container_name: normalizer
+  # init.sql only runs on an EMPTY data volume; this re-applies it (it is
+  # idempotent) so an existing database gets the new tables/columns.
+  db-migrate:
+    image: postgres:15-alpine
+    container_name: db-migrate
     depends_on:
-      kafka:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    env_file:
-      - .env
-    volumes:
-      - ./shared:/app/shared
-      - ./services/normalizer:/app
-    restart: unless-stopped
-
-  enricher:
-    build:
-      context: ./services/enricher
-      dockerfile: Dockerfile
-    container_name: enricher
-    depends_on:
-      kafka:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    env_file:
-      - .env
-    volumes:
-      - ./shared:/app/shared
-      - ./services/enricher:/app
-      - ./services/enricher/mitre_map.json:/app/mitre_map.json
-      - ./services/enricher/assets.json:/app/assets.json
-    restart: unless-stopped
-
-  dlq-handler:
-    build:
-      context: ./services/dlq_handler
-      dockerfile: Dockerfile
-    container_name: dlq-handler
-    depends_on:
-      kafka:
-        condition: service_healthy
       postgres:
         condition: service_healthy
-    env_file:
-      - .env
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
-      - ./shared:/app/shared
-      - ./services/dlq_handler:/app
+      - ./database/init.sql:/init.sql:ro
+    entrypoint: ["sh", "-c", "psql -v ON_ERROR_STOP=1 -h postgres -U ${POSTGRES_USER:-soar_user} -d ${POSTGRES_DB:-soar_db} -f /init.sql"]
+    restart: "no"
+
+  # Optional: Ollama in a container instead of on the host.
+  #   docker compose --profile ollama up -d ollama
+  #   docker compose exec ollama ollama pull qwen2.5:14b
+  # and set OLLAMA_URL=http://ollama:11434 in .env
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    profiles: ["ollama"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
     restart: unless-stopped
 
-  detection-engine:
-    build:
-      context: ./services/detection-engine
-      dockerfile: dockerfile
-    container_name: detection-engine
+  # -------------------------------------------------------------------
+  # Layer 2 - ingestion pipeline
+  # -------------------------------------------------------------------
+  wazuh-poller:
+    <<: *app
+    build: { context: ., dockerfile: services/wazuh-poller/Dockerfile }
+    container_name: wazuh-poller
+    environment:
+      <<: *app-env
+    volumes:
+      - poller-state:/data
     depends_on:
-      kafka:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  normalizer:
+    <<: *app
+    build: { context: ., dockerfile: services/normalizer/Dockerfile }
+    container_name: normalizer
+    environment:
+      <<: *app-env
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
-    env_file:
-      - .env
+
+  enricher:
+    <<: *app
+    build: { context: ., dockerfile: services/enricher/Dockerfile }
+    container_name: enricher
+    environment:
+      <<: *app-env
     volumes:
-      - ./shared:/app/shared
-      - ./services/detection-engine:/app
-    restart: unless-stopped
-
-  watchdog:
-   build:
-    context: .
-    dockerfile: ./services/watchdog/Dockerfile
-   container_name: watchdog
-   depends_on:
-    redis:
-      condition: service_healthy
-    postgres:
-      condition: service_healthy
-   env_file:
-    - .env
-   volumes:
-    - ./shared:/app/shared
-    - /var/run/docker.sock:/var/run/docker.sock
-    - ./secrets/watchdog_id_ed25519:/app/ssh/watchdog_id_ed25519:ro
-   restart: unless-stopped
-   environment:
-      - SSH_KEY_PATH=/app/ssh/watchdog_id_ed25519
-
-  verification:
-    build: ./services/verification
-    env_file: .env
+      - ./services/enricher/assets.json:/app/assets.json:ro
+      - ./services/enricher/mitre_map.json:/app/mitre_map.json:ro
+      - ./geoip:/app/geoip:ro          # optional GeoLite2-City.mmdb
     depends_on:
-      - redis
-      - postgres
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
 
-  dashboard_api:
-   build: ./services/dashboard_api
-   env_file: .env
-   ports:
-    - "8001:8001"
-   volumes:
-    - ./shared:/app/shared
-   depends_on:
-    - redis
-    - postgres
+  detection-engine:
+    <<: *app
+    build: { context: ., dockerfile: services/detection-engine/Dockerfile }
+    container_name: detection-engine
+    environment:
+      <<: *app-env
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  es-writer:
+    <<: *app
+    build: { context: ., dockerfile: services/es-writer/Dockerfile }
+    container_name: es-writer
+    environment:
+      <<: *app-env
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  dlq-handler:
+    <<: *app
+    build: { context: ., dockerfile: services/dlq_handler/Dockerfile }
+    container_name: dlq-handler
+    environment:
+      <<: *app-env
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
 
   pipeline-monitor:
-    build: ./services/pipeline-monitor
+    <<: *app
+    build: { context: ., dockerfile: services/pipeline-monitor/Dockerfile }
     container_name: pipeline-monitor
-    restart: unless-stopped
-    depends_on: [kafka]
     environment:
-      - PYTHONUNBUFFERED=1
-      - KAFKA_BROKER=kafka:29092
-      - TOPIC_GROUP_PAIRS=raw-alerts:normalizer-group,normalized-events:enricher-group,enriched-events:detection-engine-group,failed-events:dlq-handler-group
-      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL}
-      - LAG_THRESHOLD=100
+      <<: *app-env
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
 
-  evaluation:
-    build: ./tools/evaluation
-    profiles: ["tools"]
+  # -------------------------------------------------------------------
+  # Layer 3 - LLM orchestrator
+  # -------------------------------------------------------------------
+  orchestrator:
+    <<: *app
+    build: { context: ., dockerfile: services/orchestrator/Dockerfile }
+    image: protego-orchestrator:latest
+    container_name: protego-orchestrator
+    ports:
+      - "8000:8000"
     environment:
-      - ORCHESTRATOR_HOST=100.82.97.75
-      - ORCHESTRATOR_SSH_USER=h pp
-      - ORCHESTRATOR_CONTAINER=protego-orchestrator
-      - SSH_KEY_PATH=/app/ssh/watchdog_id_ed25519
-      - AGENTS_HOST=100.103.120.48
-      - AGENTS_SSH_USER=HP
-      - POSTGRES_DSN=dbname=soar_db user=soar_user password=soar_password123 host=postgres port=5432
+      <<: *app-env
+      CHROMADB_PATH: /data/chromadb_store
     volumes:
-      - ./secrets/watchdog_id_ed25519:/app/ssh/watchdog_id_ed25519:ro
-      - ./tools/evaluation/results:/results
+      - chromadb-data:/data/chromadb_store
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+  # -------------------------------------------------------------------
+  # Layer 4 - specialist agents (one image, six containers)
+  # -------------------------------------------------------------------
+  triage:
+    <<: *agent
+    container_name: protego-triage
+    command: ["python", "-m", "agents.triage_agent"]
+
+  investigation:
+    <<: *agent
+    container_name: protego-investigation
+    command: ["python", "-m", "agents.investigation_agent"]
+
+  response:
+    <<: *agent
+    container_name: protego-response
+    command: ["python", "-m", "agents.response_agent"]
+
+  containment:
+    <<: *agent
+    container_name: protego-containment
+    command: ["python", "-m", "agents.containment_agent"]
+
+  notification:
+    <<: *agent
+    container_name: protego-notification
+    command: ["python", "-m", "agents.notification_agent"]
+
+  learning:
+    <<: *agent
+    container_name: protego-learning
+    command: ["python", "-m", "agents.learning_agent"]
+
+  # -------------------------------------------------------------------
+  # Layer 5 - self-healing + dashboard backend
+  # -------------------------------------------------------------------
+  watchdog:
+    <<: *app
+    build: { context: ., dockerfile: services/watchdog/Dockerfile }
+    container_name: watchdog
+    environment:
+      <<: *app-env
+    volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
-      - redis
-      - postgres
+      redis:
+        condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
 
+  verification:
+    <<: *app
+    build: { context: ., dockerfile: services/verification/Dockerfile }
+    container_name: verification
+    environment:
+      <<: *app-env
+    volumes:
+      - ./secrets:/app/ssh:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
+
+  dashboard-api:
+    <<: *app
+    build: { context: ., dockerfile: services/dashboard_api/Dockerfile }
+    container_name: dashboard-api
+    ports:
+      - "8001:8001"
+    environment:
+      <<: *app-env
+    depends_on:
+      redis:
+        condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
+
+  # -------------------------------------------------------------------
+  # Tools (docker compose --profile tools ...) - see tools/run-tools.ps1
+  # -------------------------------------------------------------------
   baseline-dispatcher:
+    <<: *app
     build: ./tools/baseline-dispatcher
+    container_name: baseline-dispatcher
     profiles: ["tools"]
-    depends_on: [redis, postgres]
+    restart: "no"
+    environment:
+      <<: *app-env
+    networks:
+      default:
+        # agents keep calling http://orchestrator:8000 - in baseline mode the
+        # real orchestrator is stopped and this container answers instead
+        aliases: [orchestrator]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  evaluation:
+    <<: *app
+    build: ./tools/evaluation
+    container_name: evaluation
+    profiles: ["tools"]
+    restart: "no"
+    environment:
+      <<: *app-env
+      SSH_KEY_PATH: /app/ssh/id_ed25519
+    volumes:
+      - ./secrets:/app/ssh:ro
+      - ./tools/evaluation/results:/results
+      - /var/run/docker.sock:/var/run/docker.sock
 
   es-init:
     image: curlimages/curl:latest
     profiles: ["tools"]
     volumes:
-      - ./tools/elasticsearch/ilm-policies.sh:/ilm-policies.sh
+      - ./tools/elasticsearch/ilm-policies.sh:/ilm-policies.sh:ro
     entrypoint: ["/bin/sh", "/ilm-policies.sh"]
     environment:
-      - ES_URL=${ELASTICSEARCH_URL}
+      ES_URL: ${ELASTICSEARCH_URL:-}
+      ES_USER: ${ELASTICSEARCH_USER:-}
+      ES_PASSWORD: ${ELASTICSEARCH_PASS:-}
 
 volumes:
   redis-data:
   postgres-data:
+  chromadb-data:
+  poller-state:
+  ollama-data:

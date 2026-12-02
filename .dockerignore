@@ -1,0 +1,17 @@
+# Keep the build context small and secret-free (context = repo root)
+.git
+.env
+*.env
+secrets/
+**/__pycache__
+**/*.pyc
+venv/
+.venv/
+**/chromadb_store*/
+**/chroma_db/
+services/detection-engine/training/cicids2017/
+tools/evaluation/results/
+*.zip
+*.tar.gz
+*.log
+*.pdf

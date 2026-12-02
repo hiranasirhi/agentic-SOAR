@@ -1,193 +1,193 @@
 """
-baseline-dispatcher
-====================
-Stands in for the LLM Orchestrator during "baseline" evaluation runs
-(§10.1, condition 2). Consumes confirmed incidents directly from the
-`incidents` Kafka topic and dispatches a fixed rule-based action —
-no ChromaDB retrieval, no ReAct loop, no Qwen 2.5 call.
+baseline-dispatcher  (evaluation condition 2, proposal §10.1)
 
-Only ONE of these two ever runs at a time:
-  - "full" mode  -> real Orchestrator (Person B's host) is up, this container
-                    is stopped.
-  - "baseline" mode -> this container is up, real Orchestrator is stopped
-                    (via harness's mode_control.py, over SSH).
-The evaluation harness handles that toggle — this script assumes it is the
-only thing serving tasks when it's running.
+Stands in for the LLM Orchestrator during baseline runs: consumes incidents
+from Kafka and dispatches ONE fixed rule-based action per MITRE technique
+(rules.py) - no ChromaDB retrieval, no ReAct loop, no LLM, no approval gate.
 
-*** UPDATED: no longer writes to Redis directly. ***
-Instead of guessing at the Orchestrator's Redis key shape, this now runs
-its OWN HTTP server (FastAPI, in a background thread) exposing the exact
-same contract base_agent.py's polling loop already expects:
-  GET  /agents/{agent_name}/tasks   -> drains pending tasks for that agent
-  POST /orchestrator/results        -> agents post results here
-  GET  /health                      -> liveness check
-Agents don't need to know or care whether they're talking to the real
-Orchestrator or this dispatcher — same endpoints, same shapes.
+It serves the same HTTP contract the agents already use, and joins the
+compose network under the alias `orchestrator`, so agents need no change:
 
-Requires fastapi + uvicorn — add both to
-tools/baseline-dispatcher/requirements.txt and rebuild before testing.
+  GET  /agents/{agent}/tasks                 one pending task per poll
+  POST /orchestrator/results                 agent results
+  GET  /incidents/{id}/context               incident JSON
+  GET  /incidents/{id}/results               results so far (Notification)
+  GET  /incidents/{id}/approval_status       always not_required
+  POST /memory/check_false_positive          never a known FP (no memory)
+  POST /memory/store_incident                accepted, not stored
+  GET  /health
 
-Port 8000 — confirm nothing else on this host is already bound to it
-(`docker ps`) before deploying.
+Incidents, agent_actions and closure are written to Postgres exactly like
+the real orchestrator does, so the Learning agent computes MTTD/MTTR for
+both conditions the same way.
+
+Only one of orchestrator / baseline-dispatcher runs at a time; see
+tools/evaluation/mode_control.py.
 """
 
 import json
 import os
+import sys
 import threading
-import time
 import uuid
 from datetime import datetime, timezone
 
 import psycopg2
-import psycopg2.extras
-from fastapi import FastAPI
 import uvicorn
+from fastapi import FastAPI, HTTPException
 from kafka import KafkaConsumer
 
 from rules import resolve_action
 
-KAFKA_BROKER = os.environ["KAFKA_BROKER"]
+sys.stdout.reconfigure(line_buffering=True)
+
+KAFKA_BROKER = (os.environ.get("KAFKA_BOOTSTRAP_SERVERS") or os.environ.get("KAFKA_BROKER")
+                or "kafka:29092")
 INCIDENTS_TOPIC = os.environ.get("INCIDENTS_TOPIC", "incidents")
-PG_DSN = os.environ["POSTGRES_DSN"]  # e.g. "host=... dbname=... user=... password=..."
 HTTP_PORT = int(os.environ.get("BASELINE_DISPATCHER_PORT", "8000"))
+PG_DSN = os.environ.get("POSTGRES_DSN") or (
+    f"host={os.environ.get('POSTGRES_HOST', 'postgres')} port={os.environ.get('POSTGRES_PORT', '5432')} "
+    f"dbname={os.environ.get('POSTGRES_DB', 'soar_db')} user={os.environ.get('POSTGRES_USER', 'soar_user')} "
+    f"password={os.environ.get('POSTGRES_PASSWORD', '')}"
+)
 
-# --- in-memory task store, shared between the Kafka consumer thread and
-#     the HTTP server thread — protected by _lock throughout ---
 _lock = threading.Lock()
-_pending_tasks = {}       # {agent_name: [task_dict, ...]}
-_results = {}              # {task_id: result_dict}
-_expected_actions = {}     # {incident_id: remaining_count} — resolves the
-                            # "how do we know an incident is fully handled"
-                            # gap: decremented as results land, incident
-                            # closed when it hits zero.
+_pending = {}          # {agent: [task, ...]}
+_tasks = {}            # {task_id: task}
+_results = {}          # {task_id: result}
+_incidents = {}        # {incident_id: incident}
+_remaining = {}        # {incident_id: outstanding task count}
 
 
-def build_task(incident: dict, rule: dict) -> dict:
-    """Shape matches what base_agent.py's task executor expects —
-    task_id/incident_id/action carried over from the original version,
-    plus incident_context bundled in so agents never need a separate
-    call back to this dispatcher to get incident details."""
-    return {
+def pg_execute(sql: str, params: tuple):
+    try:
+        conn = psycopg2.connect(PG_DSN)
+        with conn, conn.cursor() as cur:
+            cur.execute(sql, params)
+        conn.close()
+    except Exception as e:
+        print(f"[BASELINE] postgres error: {e}")
+
+
+def dispatch(incident: dict, detected_at: datetime):
+    incident.setdefault("incident_id", f"INC-{uuid.uuid4().hex[:8].upper()}")
+    incident_id = incident["incident_id"]
+    technique = incident.get("mitre_technique") or incident.get("technique")
+    rule = resolve_action(technique)
+
+    pg_execute("""
+        INSERT INTO incidents (incident_id, source_ip, destination_ip, mitre_technique, mitre_tactic,
+            severity, asset_criticality, hostname, username, event_source, status, raw_event,
+            detected_at, rule_id, rule_description)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'dispatched', %s::jsonb, %s, %s, %s)
+        ON CONFLICT (incident_id) DO NOTHING
+    """, (incident_id, incident.get("source_ip"), incident.get("destination_ip"), technique,
+          incident.get("mitre_tactic"), incident.get("composite_severity") or incident.get("severity"),
+          incident.get("asset_criticality"), incident.get("hostname"), incident.get("username"),
+          incident.get("event_source"), json.dumps(incident, default=str), detected_at,
+          str(incident.get("rule_id")) if incident.get("rule_id") is not None else None,
+          incident.get("rule_description")))
+
+    task = {
         "task_id": str(uuid.uuid4()),
-        "incident_id": incident["incident_id"],
+        "incident_id": incident_id,
+        "agent": rule["agent"],
         "action": rule["action"],
+        "depends_on": [],
         "mode": "baseline",
-        "target_vm": incident.get("target_host") or incident.get("asset") or incident.get("hostname"),
-        "malicious_ip": incident.get("source_ip"),
         "severity": rule["severity_default"],
-        "dispatched_at": datetime.now(timezone.utc).isoformat(),
+        "approval_required": False,
         "incident_context": incident,
     }
-
-
-def queue_task_for_agent(agent_name: str, task: dict):
     with _lock:
-        _pending_tasks.setdefault(agent_name, []).append(task)
-        incident_id = task["incident_id"]
-        _expected_actions[incident_id] = _expected_actions.get(incident_id, 0) + 1
+        _incidents[incident_id] = incident
+        _tasks[task["task_id"]] = task
+        _pending.setdefault(rule["agent"], []).append(task)
+        _remaining[incident_id] = _remaining.get(incident_id, 0) + 1
+
+    pg_execute("""
+        INSERT INTO baseline_dispatch_log (incident_id, technique, agent, action, dispatched_at)
+        VALUES (%s, %s, %s, %s, NOW())
+    """, (incident_id, technique, rule["agent"], rule["action"]))
+    print(f"[BASELINE] {incident_id} technique={technique} -> {rule['agent']}:{rule['action']}")
 
 
-def dispatch(incident: dict):
-    technique = incident.get("mitre_technique") or incident.get("technique")
-    if not technique:
-        print(f"[BASELINE] incident {incident.get('incident_id')} has no technique field, skipping")
-        return
-
-    rule = resolve_action(technique)
-    task = build_task(incident, rule)
-    queue_task_for_agent(rule["agent"], task)
-
-    print(
-        f"[BASELINE] incident={incident['incident_id']} technique={technique} "
-        f"-> agent={rule['agent']} action={rule['action']} task_id={task['task_id']}"
-    )
-
-    log_dispatch_pg(incident, task, rule)
+app = FastAPI(title="PROTEGO baseline dispatcher")
 
 
-def log_dispatch_pg(incident: dict, task: dict, rule: dict):
-    """Kept from the original — independent, persistent record of what
-    was dispatched, since the in-memory task store empties out once
-    agents drain it (nothing here relies on Redis anymore)."""
-    try:
-        conn = psycopg2.connect(PG_DSN)
-        with conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO baseline_dispatch_log
-                    (incident_id, technique, agent, action, dispatched_at)
-                VALUES (%s, %s, %s, %s, NOW())
-                """,
-                (incident["incident_id"], incident.get("mitre_technique"), rule["agent"], rule["action"]),
-            )
-        conn.close()
-    except Exception as e:
-        print(f"[BASELINE] failed to log dispatch to postgres: {e}")
-
-
-def _close_incident_in_pg(incident_id: str):
-    try:
-        conn = psycopg2.connect(PG_DSN)
-        with conn, conn.cursor() as cur:
-            cur.execute(
-                "UPDATE incidents SET closed_at = NOW(), status = 'closed' WHERE incident_id = %s",
-                (incident_id,),
-            )
-        conn.close()
-        print(f"[BASELINE] incident {incident_id} closed — all dispatched actions completed")
-    except Exception as e:
-        print(f"[BASELINE] failed to close incident {incident_id} in postgres: {e}")
-
-
-def _maybe_close_incident(incident_id: str):
-    """Resolves the original stub: tracks how many actions were dispatched
-    per incident (_expected_actions, incremented in queue_task_for_agent),
-    decrements as each result lands, and closes the incident once every
-    dispatched action has reported back — not just on the first result."""
-    if incident_id is None:
-        return
-    with _lock:
-        remaining = _expected_actions.get(incident_id)
-        if remaining is None:
-            return  # result for an incident we have no record of dispatching
-        remaining -= 1
-        if remaining <= 0:
-            del _expected_actions[incident_id]
-            should_close = True
-        else:
-            _expected_actions[incident_id] = remaining
-            should_close = False
-    if should_close:
-        _close_incident_in_pg(incident_id)
-
-
-# --- HTTP server: same contract base_agent.py already polls against ---
-app = FastAPI()
+@app.get("/health")
+def health():
+    return {"status": "running", "mode": "baseline"}
 
 
 @app.get("/agents/{agent_name}/tasks")
 def get_tasks(agent_name: str):
     with _lock:
-        tasks = _pending_tasks.get(agent_name, [])
-        _pending_tasks[agent_name] = []  # drain on read, same as a real poll
-    return {"tasks": tasks}
+        queue = _pending.get(agent_name, [])
+        task = queue.pop(0) if queue else None
+    return {"agent": agent_name, "tasks": [task] if task else []}
 
 
 @app.post("/orchestrator/results")
 def post_result(result: dict):
+    task_id = result.get("task_id")
     with _lock:
-        _results[result["task_id"]] = result
-    _maybe_close_incident(result.get("incident_id"))
-    return {"success": True}
+        _results[task_id] = result
+        task = _tasks.get(task_id) or {}
+        incident_id = task.get("incident_id") or result.get("incident_id")
+        close = False
+        if incident_id in _remaining:
+            _remaining[incident_id] -= 1
+            if _remaining[incident_id] <= 0:
+                del _remaining[incident_id]
+                close = True
+
+    if incident_id:
+        pg_execute("""
+            INSERT INTO agent_actions (incident_id, task_id, agent_name, action, success, output,
+                                       error_message, executed_at)
+            VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, NOW())
+        """, (incident_id, task_id, result.get("agent_name"), task.get("action"),
+              bool(result.get("success")), json.dumps(result.get("output") or {}, default=str),
+              result.get("error_message")))
+    if close:
+        pg_execute("UPDATE incidents SET status = 'closed', closed_at = NOW() "
+                   "WHERE incident_id = %s AND status IN ('open', 'dispatched')", (incident_id,))
+        print(f"[BASELINE] {incident_id} closed")
+    return {"message": "Result received", "task_id": task_id, "incident_id": incident_id,
+            "status": "completed" if result.get("success") else "failed"}
 
 
-@app.get("/health")
-def health():
-    return {"status": "running"}
+@app.get("/incidents/{incident_id}/context")
+def context(incident_id: str):
+    with _lock:
+        incident = _incidents.get(incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    return incident
 
 
-def run_http_server():
-    uvicorn.run(app, host="0.0.0.0", port=HTTP_PORT)
+@app.get("/incidents/{incident_id}/results")
+def results(incident_id: str):
+    with _lock:
+        return {tid: r for tid, r in _results.items()
+                if _tasks.get(tid, {}).get("incident_id") == incident_id}
+
+
+@app.get("/incidents/{incident_id}/approval_status")
+def approval_status(incident_id: str):
+    return {"incident_id": incident_id, "approval_required": False,
+            "status": "not_required", "approved": True}
+
+
+@app.post("/memory/check_false_positive")
+def check_fp(body: dict):
+    return {"is_false_positive_pattern": False, "similarity": 0.0, "baseline": True}
+
+
+@app.post("/memory/store_incident")
+def store_incident(body: dict):
+    return {"success": True, "baseline": True, "stored": False}
 
 
 def main_loop():
@@ -199,15 +199,16 @@ def main_loop():
         enable_auto_commit=True,
         group_id="baseline-dispatcher-group",
     )
-    print(f"[BASELINE] listening on {INCIDENTS_TOPIC} ...")
+    print(f"[BASELINE] listening on {INCIDENTS_TOPIC} @ {KAFKA_BROKER}")
     for message in consumer:
         try:
-            dispatch(message.value)
+            detected = (datetime.fromtimestamp(message.timestamp / 1000, tz=timezone.utc).replace(tzinfo=None)
+                        if message.timestamp else datetime.utcnow())
+            dispatch(dict(message.value), detected)
         except Exception as e:
             print(f"[BASELINE] error dispatching incident: {e}")
 
 
 if __name__ == "__main__":
-    http_thread = threading.Thread(target=run_http_server, daemon=True)
-    http_thread.start()
+    threading.Thread(target=lambda: uvicorn.run(app, host="0.0.0.0", port=HTTP_PORT), daemon=True).start()
     main_loop()

@@ -1,1606 +1,463 @@
 # agents/response_agent.py
+"""
+Response Agent (Layer 4)
 
-import json
+Executes endpoint-level response actions on the VICTIM host of an incident:
+
+    block_ip         UFW deny rule on the victim (Linux)           -> SSH
+    isolate_host     Wazuh Active Response on the victim's agent   -> Wazuh API
+    disable_account  Samba AD account disable (LDAP), or local
+                     Linux account lock when the user is not in AD
+    kill_process     kill the malicious process (Linux / Windows)  -> SSH
+
+The orchestrator hands over ONE task with an `action` string. That string
+comes from the LLM, the fast path or the Python safety net, so it is mapped
+by keyword ("block ...", "isolate ...", "disable account ...", "kill ...").
+Generic actions such as `endpoint_response` expand into a playbook chosen by
+MITRE technique.
+
+Safety rules (proposal §7.3 hard rules):
+  * never block a private IP unless ALLOW_PRIVATE_IP_BLOCKING=true (lab),
+    never block PROTECTED_IPS or any VM in VM_INVENTORY  (shared.lab)
+  * never disable an account when TI confidence is NULL or < 0.5
+  * severity 9-10 plans only run after a human approved them (the
+    orchestrator holds the task; this agent re-checks before acting)
+
+An action that is refused by policy or does not apply to the incident is
+reported as `skipped`, not as a failure: the task still completes and the
+Notification agent reports what was (not) done.
+
+Every successful action is written to `expected_state` by BaseAgent so the
+Verification service can re-check it at T+0 / T+5 / T+15 minutes.
+"""
+
 import os
+import re
+import shlex
 import time
-import uuid
-from datetime import datetime, timezone
 from typing import Optional
 
-import paramiko
 import requests
+import urllib3
 from dotenv import load_dotenv
-from ldap3 import ALL, MODIFY_REPLACE, Connection, Server
 
 from agents.base_agent import BaseAgent
-
-from shared.constants import (
-    AGENT_RESPONSE,
-    REDIS_INCIDENT_CONTEXT,
-    SEVERITY_CRITICAL,
-    SEVERITY_HIGH,
-)
-
-from shared.models import (
-    AgentResult,
-    Incident,
-    TaskPlan,
-)
-
+from shared import settings
+from shared.constants import AGENT_RESPONSE
+from shared.lab import block_policy, find_vm, load_inventory, ssh_exec
 
 load_dotenv()
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+# Technique -> default playbook for generic actions ("endpoint_response")
+TECHNIQUE_PLAYBOOKS = {
+    "T1110": ["block_ip", "disable_account"],          # brute force
+    "T1021": ["block_ip", "disable_account"],          # lateral movement
+    "T1046": ["block_ip"],                             # network scanning
+    "T1059": ["kill_process", "block_ip"],             # execution
+    "T1059.001": ["kill_process", "block_ip"],         # PowerShell
+    "T1003": ["isolate_host", "disable_account"],      # credential dumping
+    "T1068": ["kill_process", "disable_account"],      # privilege escalation
+    "T1041": ["block_ip", "isolate_host"],             # exfiltration
+    "T1053": ["kill_process"],                         # scheduled task
+    "T1547": ["kill_process"],                         # autostart persistence
+    "T1565": ["isolate_host"],                         # data manipulation
+}
+DEFAULT_PLAYBOOK = ["block_ip"]
+
+
+def map_action(action: str, technique: Optional[str]) -> list:
+    """Map a free-text TaskPlan action to concrete primitive actions."""
+    # word-prefix matching on a normalised string ("block" must not match "lock")
+    text = " " + re.sub(r"[^a-z0-9]+", " ", (action or "").lower()) + " "
+
+    def has(*prefixes):
+        return any(f" {p}" in text for p in prefixes)
+
+    primitives = []
+    if has("block", "deny", "firewall", "ban"):
+        primitives.append("block_ip")
+    if has("isolat", "quarantin"):
+        primitives.append("isolate_host")
+    if has("disabl", "account", "lock", "credential", "suspend"):
+        primitives.append("disable_account")
+    if has("kill", "terminat", "process", "persistence"):
+        primitives.append("kill_process")
+    if primitives:
+        return list(dict.fromkeys(primitives))
+
+    technique = (technique or "").upper()
+    return list(TECHNIQUE_PLAYBOOKS.get(technique)
+                or TECHNIQUE_PLAYBOOKS.get(technique.split(".")[0])
+                or DEFAULT_PLAYBOOK)
+
+
+def _skipped(action: str, reason: str, **extra) -> dict:
+    return {"action": action, "success": False, "skipped": True, "reason": reason, **extra}
 
 
 class ResponseAgent(BaseAgent):
 
     def __init__(self):
-
         super().__init__(AGENT_RESPONSE)
 
-        # ========================================================
-        # SSH CONFIG
-        # ========================================================
+        self.inventory = load_inventory()
 
-        self.ssh_user = os.getenv(
-            "VM_SSH_USER",
-            "ubuntu"
-        )
+        # Wazuh manager REST API (port 55000)
+        self.wazuh_url = settings.env("WAZUH_API_URL", "WAZUH_URL", default="").rstrip("/")
+        self.wazuh_user = settings.env("WAZUH_API_USER", default="wazuh-wui")
+        self.wazuh_pass = settings.env("WAZUH_API_PASS", default="")
+        self.wazuh_isolation_command = settings.env("WAZUH_ISOLATION_COMMAND", default="isolation")
+        self.wazuh_isolation_custom = settings.env_bool("WAZUH_ISOLATION_CUSTOM", default=False)
 
-        self.ssh_key_path = os.getenv(
-            "VM_SSH_KEY_PATH",
-            "~/.ssh/id_rsa"
-        )
+        # Samba AD
+        self.ad_server = settings.env("AD_SERVER", default="")
+        self.ad_user = settings.env("AD_BIND_USER", "AD_USER", default="")
+        self.ad_pass = settings.env("AD_BIND_PASS", "AD_PASS", default="")
+        self.ad_base_dn = settings.env("AD_BASE_DN", default="dc=lab,dc=local")
+        self.ad_use_ssl = settings.env_bool("AD_USE_SSL", default=False)
 
-        self.ssh_password = os.getenv(
-            "VM_SSH_PASSWORD",
-            ""
-        )
+        # How long to re-confirm an approval the orchestrator already gated
+        self.approval_wait_seconds = settings.env_int("RESPONSE_APPROVAL_WAIT_SECONDS", default=60)
 
-        # ========================================================
-        # WAZUH API
-        # ========================================================
-        #
-        # IMPORTANT:
-        # Wazuh Manager API is normally port 55000.
-        #
-        # 9200 = OpenSearch / Elasticsearch
-        # 55000 = Wazuh Manager API
-        #
-        # ========================================================
-
-        self.wazuh_url = os.getenv(
-            "WAZUH_URL",
-            "https://localhost:55000"
-        ).rstrip("/")
-
-        self.wazuh_user = os.getenv(
-            "WAZUH_API_USER",
-            "wazuh"
-        )
-
-        self.wazuh_pass = os.getenv(
-            "WAZUH_API_PASS",
-            "wazuh"
-        )
-
-        # ========================================================
-        # ACTIVE DIRECTORY / SAMBA
-        # ========================================================
-
-        self.ad_server = os.getenv(
-            "AD_SERVER",
-            ""
-        )
-
-        self.ad_user = os.getenv(
-            "AD_BIND_USER",
-            ""
-        )
-
-        self.ad_pass = os.getenv(
-            "AD_BIND_PASS",
-            ""
-        )
-
-        self.ad_base_dn = os.getenv(
-            "AD_BASE_DN",
-            "dc=lab,dc=local"
-        )
-
-        # ========================================================
-        # ORCHESTRATOR
-        # ========================================================
-
-        self.orchestrator_url = os.getenv(
-            "ORCHESTRATOR_URL",
-            "http://localhost:8000"
-        ).rstrip("/")
-
-        # ========================================================
-        # PRIVATE IP RANGES
-        # ========================================================
-
-        self.private_ranges = [
-            "10.",
-            "192.168.",
-            "172.16.",
-            "172.17.",
-            "172.18.",
-            "172.19.",
-            "172.20.",
-            "172.21.",
-            "172.22.",
-            "172.23.",
-            "172.24.",
-            "172.25.",
-            "172.26.",
-            "172.27.",
-            "172.28.",
-            "172.29.",
-            "172.30.",
-            "172.31.",
-            "127.",
-            "localhost"
-        ]
-
-        print(f"[{AGENT_RESPONSE}] Initialized")
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Wazuh URL: {self.wazuh_url}"
-        )
+        print(f"[{AGENT_RESPONSE}] VM inventory: {[vm['name'] for vm in self.inventory] or 'EMPTY'}")
+        print(f"[{AGENT_RESPONSE}] Wazuh API: {self.wazuh_url or 'NOT configured'}")
+        print(f"[{AGENT_RESPONSE}] AD server: {self.ad_server or 'NOT configured'}")
 
     # ============================================================
-    # APPROVAL GATE
+    # APPROVAL (second line of defence - the orchestrator gates first)
     # ============================================================
 
-    def check_approval(
-        self,
-        task_plan: TaskPlan
-    ) -> bool:
+    def check_approval(self, task: dict) -> tuple:
+        if not task.get("approval_required"):
+            return True, "not_required"
+        if task.get("approval_status") == "approved":
+            return True, "approved"
 
-        if not task_plan.approval_required:
-            return True
-
-        incident_id = task_plan.incident_id
-
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Checking approval for incident "
-            f"{incident_id} "
-            f"(severity={task_plan.severity})"
-        )
-
-        max_wait = 600
-        poll_interval = 15
-        waited = 0
-
-        while waited < max_wait:
-
+        incident_id = task.get("incident_id")
+        deadline = time.time() + self.approval_wait_seconds
+        status = "pending"
+        while time.time() < deadline:
             try:
-
-                response = requests.get(
-                    f"{self.orchestrator_url}"
-                    f"/incidents/{incident_id}"
-                    f"/approval_status",
-                    timeout=10
-                )
-
-                if response.status_code != 200:
-
-                    print(
-                        f"[{AGENT_RESPONSE}] "
-                        f"Approval endpoint returned "
-                        f"{response.status_code}"
-                    )
-
-                    time.sleep(poll_interval)
-                    waited += poll_interval
-                    continue
-
-                status = response.json().get(
-                    "approval_status",
-                    "pending"
-                )
-
-                if status == "approved":
-
-                    print(
-                        f"[{AGENT_RESPONSE}] "
-                        f"APPROVED — proceeding"
-                    )
-
-                    return True
-
-                if status == "rejected":
-
-                    print(
-                        f"[{AGENT_RESPONSE}] "
-                        f"REJECTED — standing down"
-                    )
-
-                    return False
-
-                print(
-                    f"[{AGENT_RESPONSE}] "
-                    f"Waiting for approval... "
-                    f"({waited}s elapsed)"
-                )
-
+                r = requests.get(f"{self.orchestrator_url}/incidents/{incident_id}/approval_status",
+                                 timeout=10)
+                if r.status_code == 200:
+                    status = r.json().get("status", "pending")
+                    if status in ("approved", "not_required"):
+                        return True, status
+                    if status in ("rejected", "timeout"):
+                        return False, status
             except Exception as e:
-
-                print(
-                    f"[{AGENT_RESPONSE}] "
-                    f"Approval check error: {e}"
-                )
-
-            time.sleep(poll_interval)
-            waited += poll_interval
-
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Approval timeout after "
-            f"{max_wait}s — standing down"
-        )
-
-        return False
+                print(f"[{AGENT_RESPONSE}] approval check error: {e}")
+            time.sleep(5)
+        return False, status
 
     # ============================================================
-    # PRIVATE IP CHECK
+    # INCIDENT HELPERS
     # ============================================================
 
-    def is_private_ip(
-        self,
-        ip: str
-    ) -> bool:
+    def resolve_victim(self, incident: dict) -> dict:
+        """The host the attack landed on. Host-based Wazuh alerts carry
+        the reporting agent in raw_log.agent; network alerts carry the
+        victim as destination_ip."""
+        raw_agent = (incident.get("raw_log") or {}).get("agent") or {}
+        vm = (find_vm(self.inventory, name=incident.get("hostname"))
+              or find_vm(self.inventory, name=raw_agent.get("name"))
+              or find_vm(self.inventory, agent_id=raw_agent.get("id"))
+              or find_vm(self.inventory, host=raw_agent.get("ip"))
+              or find_vm(self.inventory, host=incident.get("destination_ip")))
+        if vm:
+            return dict(vm)
 
-        if not ip:
-            return False
+        host = raw_agent.get("ip") or incident.get("destination_ip")
+        if host and host != "any":
+            return {"name": incident.get("hostname") or raw_agent.get("name") or host,
+                    "host": host,
+                    "agent_id": raw_agent.get("id"),
+                    "os": "windows" if "win" in str(incident.get("event_source", "")).lower() else "linux",
+                    "firewall": True,
+                    "in_inventory": False}
+        return {}
 
-        for prefix in self.private_ranges:
-
-            if ip.startswith(prefix):
-                return True
-
-        return False
+    @staticmethod
+    def extract_process(incident: dict) -> dict:
+        raw = incident.get("raw_log") or {}
+        if isinstance(raw.get("malicious_process"), dict):
+            return raw["malicious_process"]
+        data = raw.get("data") or {}
+        win = ((data.get("win") or {}).get("eventdata")) or {}
+        if win.get("processId") or win.get("image"):
+            return {"pid": win.get("processId"),
+                    "process_name": os.path.basename(str(win.get("image") or "").replace("\\", "/"))}
+        audit = data.get("audit") or {}
+        if audit.get("pid") or audit.get("exe"):
+            return {"pid": audit.get("pid"), "process_name": os.path.basename(str(audit.get("exe") or ""))}
+        if data.get("process") or data.get("pid"):
+            return {"pid": data.get("pid"), "process_name": data.get("process")}
+        return {}
 
     # ============================================================
-    # BLOCK IP
+    # ACTION: BLOCK IP (UFW on the victim)
     # ============================================================
 
-    def block_ip(
-        self,
-        target_vm_ip: str,
-        malicious_ip: str
-    ) -> dict:
+    def block_ip(self, victim: dict, malicious_ip: str) -> dict:
+        allowed, reason = block_policy(malicious_ip, self.inventory)
+        if not allowed:
+            return _skipped("block_ip", reason, malicious_ip=malicious_ip)
+        if not victim:
+            return _skipped("block_ip", "victim host could not be determined", malicious_ip=malicious_ip)
+        if victim.get("os", "linux") != "linux":
+            return _skipped("block_ip", f"{victim['name']} is not a Linux/UFW host "
+                                        f"(Containment agent blocks network-wide)",
+                            malicious_ip=malicious_ip, target_vm=victim["name"])
 
-        if self.is_private_ip(malicious_ip):
+        ip = shlex.quote(malicious_ip)
+        print(f"[{AGENT_RESPONSE}] Blocking {malicious_ip} on {victim['name']} ({victim['host']})")
+        ok, out = ssh_exec(victim, f"sudo -n ufw insert 1 deny from {ip} to any")
+        _, status = ssh_exec(victim, "sudo -n ufw status")
+        verified = malicious_ip in status
+        return {
+            "action": "block_ip",
+            "success": verified,
+            "verified": verified,
+            "malicious_ip": malicious_ip,
+            "target_vm": victim["name"],
+            "target_ip": victim["host"],
+            "ufw_output": out.strip()[:500],
+            **({} if verified else {"error": f"UFW rule not present after command: {out.strip()[:300]}"}),
+        }
 
-            return {
-                "action": "block_ip",
-                "success": False,
-                "error": (
-                    f"REJECTED: {malicious_ip} "
-                    f"is a private IP range."
-                ),
-                "malicious_ip": malicious_ip,
-                "target_vm": target_vm_ip
-            }
+    # ============================================================
+    # ACTION: ISOLATE HOST (Wazuh Active Response)
+    # ============================================================
 
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Blocking IP {malicious_ip} "
-            f"on {target_vm_ip}"
-        )
+    def _wazuh_token(self) -> str:
+        r = requests.post(f"{self.wazuh_url}/security/user/authenticate",
+                          auth=(self.wazuh_user, self.wazuh_pass), verify=False, timeout=10)
+        r.raise_for_status()
+        token = r.json().get("data", {}).get("token")
+        if not token:
+            raise RuntimeError("Wazuh authentication returned no token")
+        return token
 
-        ssh = paramiko.SSHClient()
+    def isolate_host(self, victim: dict, incident_id: str) -> dict:
+        agent_id = (victim or {}).get("agent_id")
+        if not agent_id:
+            return _skipped("isolate_host", "no Wazuh agent id for the victim host")
+        if not self.wazuh_url:
+            return _skipped("isolate_host", "WAZUH_API_URL not configured", agent_id=agent_id)
 
-        ssh.set_missing_host_key_policy(
-            paramiko.AutoAddPolicy()
-        )
-
+        print(f"[{AGENT_RESPONSE}] Isolating {victim.get('name')} via Wazuh agent {agent_id}")
         try:
-
-            key_path = os.path.expanduser(
-                self.ssh_key_path
-            )
-
-            if (
-                self.ssh_key_path
-                and os.path.exists(key_path)
-            ):
-
-                ssh.connect(
-                    target_vm_ip,
-                    username=self.ssh_user,
-                    key_filename=key_path,
-                    timeout=10
-                )
-
-            else:
-
-                ssh.connect(
-                    target_vm_ip,
-                    username=self.ssh_user,
-                    password=self.ssh_password,
-                    timeout=10
-                )
-
-            command = (
-                f"sudo ufw deny "
-                f"from {malicious_ip} "
-                f"to any"
-            )
-
-            stdin, stdout, stderr = (
-                ssh.exec_command(command)
-            )
-
-            exit_code = (
-                stdout.channel.recv_exit_status()
-            )
-
-            output = stdout.read().decode().strip()
-            error = stderr.read().decode().strip()
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"UFW command exit code: "
-                f"{exit_code}"
-            )
-
-            if output:
-                print(
-                    f"[{AGENT_RESPONSE}] "
-                    f"UFW output: {output}"
-                )
-
-            if error:
-                print(
-                    f"[{AGENT_RESPONSE}] "
-                    f"UFW stderr: {error}"
-                )
-
-            # ----------------------------------------------------
-            # VERIFY
-            # ----------------------------------------------------
-
-            stdin, stdout, stderr = (
-                ssh.exec_command(
-                    "sudo ufw status numbered"
-                )
-            )
-
-            ufw_status = stdout.read().decode()
-
-            rule_applied = (
-                malicious_ip in ufw_status
-            )
-
-            if rule_applied:
-
-                print(
-                    f"[{AGENT_RESPONSE}] "
-                    f"UFW rule verified — "
-                    f"{malicious_ip} is blocked"
-                )
-
-                return {
-                    "action": "block_ip",
-                    "success": True,
-                    "malicious_ip": malicious_ip,
-                    "target_vm": target_vm_ip,
-                    "verified": True,
-                    "ufw_output": output
-                }
-
-            return {
-                "action": "block_ip",
-                "success": False,
-                "error": (
-                    "UFW command ran but "
-                    "rule was not found"
-                ),
-                "malicious_ip": malicious_ip,
-                "target_vm": target_vm_ip,
-                "verified": False
-            }
-
-        except Exception as e:
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"block_ip error: {e}"
-            )
-
-            return {
-                "action": "block_ip",
-                "success": False,
-                "error": str(e),
-                "malicious_ip": malicious_ip,
-                "target_vm": target_vm_ip
-            }
-
-        finally:
-
-            ssh.close()
-
-    # ============================================================
-    # WAZUH HOST ISOLATION
-    # ============================================================
-
-    def isolate_host(
-        self,
-        agent_id: str,
-        incident_id: str
-    ) -> dict:
-
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Isolating host via Wazuh agent "
-            f"{agent_id}"
-        )
-
-        try:
-
-            # ----------------------------------------------------
-            # AUTHENTICATE
-            # ----------------------------------------------------
-
-            token_response = requests.post(
-                f"{self.wazuh_url}"
-                f"/security/user/authenticate",
-                auth=(
-                    self.wazuh_user,
-                    self.wazuh_pass
-                ),
-                verify=False,
-                timeout=10
-            )
-
-            if token_response.status_code != 200:
-
-                return {
-                    "action": "isolate_host",
-                    "success": False,
-                    "error": (
-                        "Wazuh authentication failed: "
-                        f"{token_response.status_code}"
-                    )
-                }
-
-            token_data = token_response.json()
-
-            token = (
-                token_data
-                .get("data", {})
-                .get("token")
-            )
-
-            if not token:
-
-                return {
-                    "action": "isolate_host",
-                    "success": False,
-                    "error": (
-                        "Wazuh authentication "
-                        "returned no token"
-                    )
-                }
-
-            headers = {
-                "Authorization": f"Bearer {token}"
-            }
-
-            # ----------------------------------------------------
-            # ACTIVE RESPONSE
-            # ----------------------------------------------------
-
-            ar_response = requests.put(
-                f"{self.wazuh_url}"
-                f"/active-response",
+            headers = {"Authorization": f"Bearer {self._wazuh_token()}"}
+            r = requests.put(
+                f"{self.wazuh_url}/active-response",
                 headers=headers,
+                params={"agents_list": agent_id},
                 json={
-                    "command": "isolation",
-                    "custom": False,
-                    "arguments": [
-                        incident_id
-                    ],
-                    "alert": {
-                        "data": {
-                            "srcip":
-                                "isolation_triggered_by_protego"
-                        }
-                    }
+                    "command": self.wazuh_isolation_command,
+                    "custom": self.wazuh_isolation_custom,
+                    "arguments": [incident_id],
+                    "alert": {"data": {"srcip": "isolation_triggered_by_protego"}},
                 },
-                params={
-                    "agents_list": agent_id
-                },
-                verify=False,
-                timeout=15
+                verify=False, timeout=15,
             )
-
-            if ar_response.status_code in (200, 201):
-
-                print(
-                    f"[{AGENT_RESPONSE}] "
-                    f"Host isolation command sent "
-                    f"to agent {agent_id}"
-                )
-
-                try:
-                    response_data = (
-                        ar_response.json()
-                    )
-                except Exception:
-                    response_data = (
-                        ar_response.text
-                    )
-
-                return {
-                    "action": "isolate_host",
-                    "success": True,
-                    "agent_id": agent_id,
-                    "wazuh_response": response_data
-                }
-
+            body = r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text
+            failed = isinstance(body, dict) and body.get("data", {}).get("total_failed_items", 0) > 0
+            ok = r.status_code in (200, 201) and not failed
             return {
                 "action": "isolate_host",
-                "success": False,
-                "error": (
-                    "Active Response failed: "
-                    f"{ar_response.status_code}"
-                ),
-                "response": ar_response.text
+                "success": ok,
+                "agent_id": agent_id,
+                "target_vm": victim.get("name"),
+                "wazuh_response": body,
+                **({} if ok else {"error": f"Active Response failed: HTTP {r.status_code}"}),
             }
-
         except Exception as e:
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"isolate_host error: {e}"
-            )
-
-            return {
-                "action": "isolate_host",
-                "success": False,
-                "error": str(e)
-            }
+            return {"action": "isolate_host", "success": False, "agent_id": agent_id, "error": str(e)}
 
     # ============================================================
-    # DISABLE ACCOUNT
+    # ACTION: DISABLE ACCOUNT
     # ============================================================
 
-    def disable_account(
-        self,
-        username: str,
-        ti_confidence: Optional[float]
-    ) -> dict:
+    def disable_account(self, username: str, ti_confidence, victim: dict) -> dict:
+        if not username:
+            return _skipped("disable_account", "incident has no username")
+        if ti_confidence is None:
+            return _skipped("disable_account",
+                            "TI confidence is NULL - hard rule: escalate to a human instead",
+                            username=username, escalate=True)
+        if float(ti_confidence) < 0.5:
+            return _skipped("disable_account",
+                            f"TI confidence {ti_confidence} below 0.5 threshold", username=username)
 
-        if ti_confidence is not None:
+        if self.ad_server:
+            result = self._disable_ad_account(username)
+            if result.get("success") or "not found" not in str(result.get("error", "")):
+                return result
+        # Not an AD user: lock the local account on a Linux victim
+        if victim and victim.get("os", "linux") == "linux":
+            return self._lock_local_account(username, victim)
+        return _skipped("disable_account", "AD not configured and victim is not a Linux host",
+                        username=username)
 
-            if ti_confidence < 0.5:
-
-                return {
-                    "action": "disable_account",
-                    "success": False,
-                    "error": (
-                        f"REJECTED: TI confidence "
-                        f"{ti_confidence} below 0.5"
-                    ),
-                    "username": username
-                }
-
-        else:
-
-            return {
-                "action": "disable_account",
-                "success": False,
-                "error": (
-                    "REJECTED: Null TI confidence. "
-                    "Mandatory escalation required."
-                ),
-                "username": username
-            }
-
-        if not self.ad_server:
-
-            return {
-                "action": "disable_account",
-                "success": False,
-                "error": (
-                    "AD_SERVER is not configured"
-                ),
-                "username": username
-            }
-
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Disabling account: {username}"
-        )
+    def _disable_ad_account(self, username: str) -> dict:
+        from ldap3 import ALL, MODIFY_REPLACE, Connection, Server
+        from ldap3.utils.conv import escape_filter_chars
 
         conn = None
-
         try:
-
-            server = Server(
-                self.ad_server,
-                get_info=ALL
-            )
-
-            conn = Connection(
-                server,
-                user=self.ad_user,
-                password=self.ad_pass,
-                auto_bind=True
-            )
-
-            conn.search(
-                self.ad_base_dn,
-                f"(sAMAccountName={username})",
-                attributes=[
-                    "userAccountControl",
-                    "distinguishedName"
-                ]
-            )
-
+            server = Server(self.ad_server, use_ssl=self.ad_use_ssl, get_info=ALL, connect_timeout=5)
+            conn = Connection(server, user=self.ad_user, password=self.ad_pass,
+                              auto_bind=True, receive_timeout=10)
+            flt = f"(sAMAccountName={escape_filter_chars(username)})"
+            conn.search(self.ad_base_dn, flt, attributes=["userAccountControl", "distinguishedName"])
             if not conn.entries:
-
-                return {
-                    "action": "disable_account",
-                    "success": False,
-                    "error": (
-                        f"User {username} "
-                        f"not found in AD"
-                    ),
-                    "username": username
-                }
-
-            user_dn = (
-                conn.entries[0]
-                .distinguishedName.value
-            )
-
-            current_uac = (
-                conn.entries[0]
-                .userAccountControl.value
-            )
-
-            new_uac = current_uac | 0x0002
-
-            conn.modify(
-                user_dn,
-                {
-                    "userAccountControl": [
-                        (
-                            MODIFY_REPLACE,
-                            [new_uac]
-                        )
-                    ]
-                }
-            )
-
-            if conn.result["result"] != 0:
-
-                return {
-                    "action": "disable_account",
-                    "success": False,
-                    "error": (
-                        f"LDAP modify failed: "
-                        f"{conn.result}"
-                    ),
-                    "username": username
-                }
-
-            # ----------------------------------------------------
-            # VERIFY ACCOUNT DISABLED
-            # ----------------------------------------------------
-
-            conn.search(
-                self.ad_base_dn,
-                f"(sAMAccountName={username})",
-                attributes=[
-                    "userAccountControl"
-                ]
-            )
-
-            if not conn.entries:
-
-                return {
-                    "action": "disable_account",
-                    "success": False,
-                    "error": (
-                        "Account disappeared "
-                        "during verification"
-                    ),
-                    "username": username
-                }
-
-            verified_uac = (
-                conn.entries[0]
-                .userAccountControl.value
-            )
-
-            is_disabled = bool(
-                verified_uac & 0x0002
-            )
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"Account {username} "
-                f"disabled: {is_disabled}"
-            )
-
-            return {
-                "action": "disable_account",
-                "success": is_disabled,
-                "username": username,
-                "user_dn": user_dn,
-                "verified_disabled": is_disabled
-            }
-
+                return {"action": "disable_account", "success": False, "username": username,
+                        "error": f"user {username} not found in AD"}
+            user_dn = conn.entries[0].distinguishedName.value
+            new_uac = int(conn.entries[0].userAccountControl.value) | 0x0002
+            conn.modify(user_dn, {"userAccountControl": [(MODIFY_REPLACE, [new_uac])]})
+            if conn.result.get("result") != 0:
+                return {"action": "disable_account", "success": False, "username": username,
+                        "error": f"LDAP modify failed: {conn.result.get('description')}"}
+            conn.search(self.ad_base_dn, flt, attributes=["userAccountControl"])
+            disabled = bool(int(conn.entries[0].userAccountControl.value) & 0x0002)
+            return {"action": "disable_account", "success": disabled, "username": username,
+                    "scope": "ad", "user_dn": user_dn, "verified_disabled": disabled}
         except Exception as e:
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"disable_account error: {e}"
-            )
-
-            return {
-                "action": "disable_account",
-                "success": False,
-                "error": str(e),
-                "username": username
-            }
-
+            return {"action": "disable_account", "success": False, "username": username, "error": str(e)}
         finally:
-
             if conn:
-
                 try:
                     conn.unbind()
                 except Exception:
                     pass
 
-    # ============================================================
-    # KILL PROCESS
-    # ============================================================
-
-    def kill_process(
-        self,
-        target_vm_ip: str,
-        process_info: dict
-    ) -> dict:
-
-        pid = process_info.get("pid")
-
-        process_name = process_info.get(
-            "process_name",
-            ""
-        )
-
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Killing process on "
-            f"{target_vm_ip}: "
-            f"pid={pid} "
-            f"name={process_name}"
-        )
-
-        ssh = paramiko.SSHClient()
-
-        ssh.set_missing_host_key_policy(
-            paramiko.AutoAddPolicy()
-        )
-
-        try:
-
-            key_path = os.path.expanduser(
-                self.ssh_key_path
-            )
-
-            if (
-                self.ssh_key_path
-                and os.path.exists(key_path)
-            ):
-
-                ssh.connect(
-                    target_vm_ip,
-                    username=self.ssh_user,
-                    key_filename=key_path,
-                    timeout=10
-                )
-
-            else:
-
-                ssh.connect(
-                    target_vm_ip,
-                    username=self.ssh_user,
-                    password=self.ssh_password,
-                    timeout=10
-                )
-
-            if pid:
-
-                command = (
-                    f"sudo kill -9 {pid}"
-                )
-
-            elif process_name:
-
-                command = (
-                    f"sudo pkill -f "
-                    f"'{process_name}'"
-                )
-
-            else:
-
-                return {
-                    "action": "kill_process",
-                    "success": False,
-                    "error": (
-                        "No PID or process name "
-                        "provided"
-                    )
-                }
-
-            stdin, stdout, stderr = (
-                ssh.exec_command(command)
-            )
-
-            exit_code = (
-                stdout.channel
-                .recv_exit_status()
-            )
-
-            # ----------------------------------------------------
-            # VERIFY
-            # ----------------------------------------------------
-
-            if pid:
-
-                check_cmd = (
-                    f"ps -p {pid}"
-                )
-
-            else:
-
-                check_cmd = (
-                    f"pgrep -f "
-                    f"'{process_name}'"
-                )
-
-            stdin, stdout, stderr = (
-                ssh.exec_command(check_cmd)
-            )
-
-            check_output = (
-                stdout.read()
-                .decode()
-                .strip()
-            )
-
-            process_killed = (
-                len(check_output) == 0
-            )
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"Process killed: "
-                f"{process_killed}"
-            )
-
-            return {
-                "action": "kill_process",
-                "success": process_killed,
-                "pid": pid,
-                "process_name": process_name,
-                "verified_killed": process_killed,
-                "exit_code": exit_code
-            }
-
-        except Exception as e:
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"kill_process error: {e}"
-            )
-
-            return {
-                "action": "kill_process",
-                "success": False,
-                "error": str(e)
-            }
-
-        finally:
-
-            ssh.close()
+    def _lock_local_account(self, username: str, victim: dict) -> dict:
+        user = shlex.quote(username)
+        ok, out = ssh_exec(victim, f"sudo -n usermod -L {user} && sudo -n chage -E 0 {user}")
+        _, status = ssh_exec(victim, f"sudo -n passwd -S {user}")
+        locked = " L " in f" {status} " or " LK " in f" {status} "
+        return {
+            "action": "disable_account",
+            "success": locked,
+            "username": username,
+            "scope": "local",
+            "target_vm": victim["name"],
+            "target_ip": victim["host"],
+            "verified_disabled": locked,
+            **({} if locked else {"error": out.strip()[:300] or status.strip()[:300]}),
+        }
 
     # ============================================================
-    # TI CONFIDENCE
+    # ACTION: KILL PROCESS
     # ============================================================
 
-    def _get_ti_confidence(
-        self,
-        incident_id: str
-    ) -> Optional[float]:
-
-        try:
-
-            key = REDIS_INCIDENT_CONTEXT.format(
-                id=incident_id
-            )
-
-            context_data = (
-                self.redis_client.get(key)
-            )
-
-            if context_data:
-
-                context = json.loads(
-                    context_data
-                )
-
-                value = context.get(
-                    "ti_confidence"
-                )
-
-                if value is not None:
-
-                    return float(value)
-
-        except Exception as e:
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"TI confidence lookup error: {e}"
-            )
-
-        return None
-
-    # ============================================================
-    # CONVERT DICT -> TASK PLAN
-    # ============================================================
-
-    def _build_task_plan(
-        self,
-        task: dict
-    ) -> TaskPlan:
-
-        """
-        Convert the dictionary received from
-        BaseAgent into the Pydantic TaskPlan model.
-
-        This fixes:
-
-            'dict' object has no attribute 'incident_id'
-        """
-
-        # The orchestrator may send either:
-        #
-        # {
-        #     "task_id": "...",
-        #     "incident_id": "...",
-        #     "action": "disable_account",
-        #     ...
-        # }
-        #
-        # or a nested task-plan dictionary.
-        #
-        # We support both.
-
-        plan_data = task.get(
-            "task_plan"
-        )
-
-        if not plan_data:
-
-            plan_data = task
-
-        incident_id = (
-            plan_data.get("incident_id")
-            or task.get("incident_id")
-        )
-
-        actions = (
-            plan_data.get("actions")
-        )
-
-        if actions is None:
-
-            action = task.get(
-                "action"
-            )
-
-            if action:
-
-                actions = [
-                    {
-                        "action": action
-                    }
-                ]
-
-            else:
-
-                actions = []
-
-        agent_sequence = (
-            plan_data.get(
-                "agent_sequence",
-                [AGENT_RESPONSE]
-            )
-        )
-
-        approval_required = bool(
-            plan_data.get(
-                "approval_required",
-                task.get(
-                    "approval_required",
-                    False
-                )
-            )
-        )
-
-        severity = int(
-            plan_data.get(
-                "severity",
-                task.get(
-                    "severity",
-                    0
-                )
-            )
-        )
-
-        reasoning_summary = (
-            plan_data.get(
-                "reasoning_summary",
-                ""
-            )
-        )
-
-        return TaskPlan(
-            incident_id=incident_id,
-            agent_sequence=agent_sequence,
-            actions=actions,
-            approval_required=approval_required,
-            severity=severity,
-            reasoning_summary=reasoning_summary
-        )
-
-    # ============================================================
-    # CONVERT DICT -> INCIDENT
-    # ============================================================
-
-    def _build_incident(
-        self,
-        task: dict,
-        incident_context: dict
-    ) -> Incident:
-
-        """
-        Convert incident context dictionary
-        into the Pydantic Incident model.
-        """
-
-        # Prefer explicit incident_context.
-        data = dict(
-            incident_context or {}
-        )
-
-        # If context doesn't contain incident_id,
-        # get it from the task.
-
-        if not data.get("incident_id"):
-
-            data["incident_id"] = (
-                task.get("incident_id")
-            )
-
-        # Some orchestrator implementations may put
-        # the actual incident under "incident".
-
-        nested_incident = task.get(
-            "incident"
-        )
-
-        if isinstance(
-            nested_incident,
-            dict
-        ):
-
-            merged = dict(
-                nested_incident
-            )
-
-            merged.update(data)
-
-            data = merged
-
-        # --------------------------------------------------------
-        # Make sure optional collection fields exist
-        # --------------------------------------------------------
-
-        data.setdefault(
-            "kill_chain_stages",
-            []
-        )
-
-        data.setdefault(
-            "correlated_event_ids",
-            []
-        )
-
-        data.setdefault(
-            "tags",
-            []
-        )
-
-        data.setdefault(
-            "fp_discount_applied",
-            0
-        )
-
-        data.setdefault(
-            "anomaly_score",
-            None
-        )
-
-        data.setdefault(
-            "is_anomaly",
-            False
-        )
-
-        data.setdefault(
-            "correlation_id",
-            None
-        )
-
-        # --------------------------------------------------------
-        # raw_log must be a dictionary
-        # --------------------------------------------------------
-
-        if not isinstance(
-            data.get("raw_log"),
-            dict
-        ):
-
-            data["raw_log"] = {}
-
-        # --------------------------------------------------------
-        # Some data may be supplied by the task itself.
-        # --------------------------------------------------------
-
-        if task.get("source_ip"):
-
-            data.setdefault(
-                "source_ip",
-                task["source_ip"]
-            )
-
-        if task.get("destination_ip"):
-
-            data.setdefault(
-                "destination_ip",
-                task["destination_ip"]
-            )
-
-        if task.get("username"):
-
-            data.setdefault(
-                "username",
-                task["username"]
-            )
-
-        if task.get("severity") is not None:
-
-            data.setdefault(
-                "severity",
-                task["severity"]
-            )
-
-        if task.get(
-            "composite_severity"
-        ) is not None:
-
-            data.setdefault(
-                "composite_severity",
-                task["composite_severity"]
-            )
-
-        # --------------------------------------------------------
-        # Validate through Pydantic
-        # --------------------------------------------------------
-
-        return Incident.model_validate(
-            data
-        )
+    def kill_process(self, victim: dict, process: dict) -> dict:
+        pid = str(process.get("pid") or "").strip()
+        name = str(process.get("process_name") or "").strip()
+        if not victim:
+            return _skipped("kill_process", "victim host could not be determined")
+        if not pid and not name:
+            return _skipped("kill_process", "no process information in the alert",
+                            target_vm=victim.get("name"))
+        if pid and not pid.isdigit():
+            pid = ""
+
+        windows = victim.get("os") == "windows"
+        if windows:
+            kill = f"taskkill /F /PID {pid}" if pid else f"taskkill /F /IM {shlex.quote(name)}"
+            check = f'tasklist /FI "PID eq {pid}"' if pid else f'tasklist /FI "IMAGENAME eq {name}"'
+        else:
+            kill = f"sudo -n kill -9 {pid}" if pid else f"sudo -n pkill -9 -x {shlex.quote(name)}"
+            check = f"ps -p {pid} -o pid=" if pid else f"pgrep -x {shlex.quote(name)}"
+
+        print(f"[{AGENT_RESPONSE}] Killing pid={pid or '-'} name={name or '-'} on {victim['name']}")
+        _, out = ssh_exec(victim, kill)
+        _, remaining = ssh_exec(victim, check)
+        if windows:
+            killed = (pid and pid not in remaining) or (not pid and name.lower() not in remaining.lower())
+        else:
+            # ps/pgrep print nothing once the process is gone; an SSH
+            # error leaves text in `remaining`, so it counts as not killed
+            killed = remaining.strip() == ""
+        return {
+            "action": "kill_process",
+            "success": bool(killed),
+            "pid": pid or None,
+            "process_name": name,
+            "target_vm": victim["name"],
+            "target_ip": victim["host"],
+            "verified_killed": bool(killed),
+            **({} if killed else {"error": out.strip()[:300]}),
+        }
 
     # ============================================================
     # EXECUTE TASK
     # ============================================================
 
-    def execute_task(
-        self,
-        task: dict,
-        incident_context: dict
-    ) -> dict:
+    def execute_task(self, task: dict, incident_context: dict) -> dict:
+        task_id = task.get("task_id")
+        incident = incident_context or task.get("incident_context") or {}
+        incident_id = task.get("incident_id") or incident.get("incident_id")
 
-        """
-        BaseAgent-compatible execute_task().
-
-        IMPORTANT:
-        BaseAgent passes dictionaries.
-
-        We convert those dictionaries into:
-
-            TaskPlan
-            Incident
-
-        before using them.
-        """
-
-        task_id = task.get(
-            "task_id"
-        )
-
-        if not task_id:
-
-            task_id = (
-                f"{task.get('incident_id', 'unknown')}"
-                f"-{AGENT_RESPONSE}-"
-                f"{uuid.uuid4().hex[:8]}"
-            )
-
-        # ========================================================
-        # BUILD MODELS
-        # ========================================================
-
-        try:
-
-            task_plan = (
-                self._build_task_plan(task)
-            )
-
-        except Exception as e:
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"TaskPlan validation failed: {e}"
-            )
-
-            return AgentResult(
-                task_id=task_id,
-                agent_name=AGENT_RESPONSE,
-                success=False,
-                output={},
-                error_message=(
-                    f"Invalid TaskPlan: {e}"
-                ),
-                timestamp=datetime.now(
-                    timezone.utc
-                )
-            ).model_dump()
-
-        try:
-
-            incident = (
-                self._build_incident(
-                    task,
-                    incident_context
-                )
-            )
-
-        except Exception as e:
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"Incident validation failed: {e}"
-            )
-
-            return AgentResult(
-                task_id=task_id,
-                agent_name=AGENT_RESPONSE,
-                success=False,
-                output={},
-                error_message=(
-                    f"Invalid Incident context: {e}"
-                ),
-                timestamp=datetime.now(
-                    timezone.utc
-                )
-            ).model_dump()
-
-        print(
-            f"\n[{AGENT_RESPONSE}] "
-            f"Task received: {task_id}"
-        )
-
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Incident: {incident.incident_id} "
-            f"(severity={incident.severity}, "
-            f"composite={incident.composite_severity})"
-        )
-
-        # ========================================================
-        # APPROVAL
-        # ========================================================
-
-        approved = self.check_approval(
-            task_plan
-        )
-
+        approved, approval = self.check_approval(task)
         if not approved:
+            return {
+                "task_id": task_id,
+                "success": False,
+                "output": {"incident_id": incident_id, "skipped": True,
+                           "reason": f"approval {approval}"},
+                "error_message": f"approval_{approval}",
+            }
 
-            return AgentResult(
-                task_id=task_id,
-                agent_name=AGENT_RESPONSE,
-                success=False,
-                output={
-                    "incident_id":
-                        incident.incident_id,
-                    "reason": (
-                        "Action not approved "
-                        "by human analyst or "
-                        "approval timed out"
-                    ),
-                    "actions_requested":
-                        task_plan.actions
-                },
-                error_message=(
-                    "approval_denied_or_timeout"
-                ),
-                timestamp=datetime.now(
-                    timezone.utc
-                )
-            ).model_dump()
+        primitives = map_action(task.get("action", ""), incident.get("mitre_technique"))
+        victim = self.resolve_victim(incident)
+        source_ip = incident.get("source_ip")
+        username = incident.get("username")
+        ti_confidence = incident.get("ti_confidence")
 
-        # ========================================================
-        # INCIDENT DATA
-        # ========================================================
-
-        source_ip = incident.source_ip
-
-        username = incident.username
-
-        target_vm_ip = (
-            incident.destination_ip
-            or incident.source_ip
-        )
-
-        # Extra information from raw_log
-
-        raw_log = incident.raw_log or {}
-
-        wazuh_agent_id = (
-            raw_log.get(
-                "wazuh_agent_id"
-            )
-            or raw_log.get(
-                "agent_id"
-            )
-            or "001"
-        )
-
-        malicious_process = (
-            raw_log.get(
-                "malicious_process",
-                {}
-            )
-        )
-
-        if not isinstance(
-            malicious_process,
-            dict
-        ):
-
-            malicious_process = {}
-
-        ti_confidence = (
-            self._get_ti_confidence(
-                incident.incident_id
-            )
-        )
-
-        # ========================================================
-        # HIGH IMPACT LOGGING
-        # ========================================================
-
-        if (
-            incident.composite_severity
-            in SEVERITY_HIGH
-            or
-            incident.composite_severity
-            == SEVERITY_CRITICAL
-        ):
-
-            print(
-                f"[{AGENT_RESPONSE}] "
-                f"High-impact incident "
-                f"(composite_severity="
-                f"{incident.composite_severity})"
-            )
-
-        # ========================================================
-        # EXECUTE ACTIONS
-        # ========================================================
+        print(f"\n[{AGENT_RESPONSE}] incident={incident_id} action='{task.get('action')}' "
+              f"-> {primitives} victim={victim.get('name') if victim else None} "
+              f"attacker={source_ip} user={username} ti={ti_confidence}")
 
         actions_taken = []
-
-        overall_success = True
-
-        errors = []
-
-        for action_item in task_plan.actions:
-
-            if not isinstance(
-                action_item,
-                dict
-            ):
-
-                result = {
-                    "action": "unknown",
-                    "success": False,
-                    "error": (
-                        "Action item is not a dictionary"
-                    )
-                }
-
+        for primitive in primitives:
+            if primitive == "block_ip":
+                result = self.block_ip(victim, source_ip)
+            elif primitive == "isolate_host":
+                result = self.isolate_host(victim, incident_id)
+            elif primitive == "disable_account":
+                result = self.disable_account(username, ti_confidence, victim)
+            elif primitive == "kill_process":
+                result = self.kill_process(victim, self.extract_process(incident))
             else:
+                result = _skipped(primitive, "unsupported action")
+            print(f"[{AGENT_RESPONSE}]   {primitive}: "
+                  f"{'SKIPPED - ' + result['reason'] if result.get('skipped') else ('OK' if result.get('success') else 'FAILED - ' + str(result.get('error')))}")
+            actions_taken.append(result)
 
-                action_type = (
-                    action_item.get("action")
-                    or action_item.get("type")
-                    or ""
-                )
-
-                print(
-                    f"[{AGENT_RESPONSE}] "
-                    f"Executing action: "
-                    f"{action_type}"
-                )
-
-                # ------------------------------------------------
-                # BLOCK IP
-                # ------------------------------------------------
-
-                if (
-                    action_type == "block_ip"
-                    and source_ip
-                    and target_vm_ip
-                ):
-
-                    result = self.block_ip(
-                        target_vm_ip,
-                        source_ip
-                    )
-
-                # ------------------------------------------------
-                # ISOLATE HOST
-                # ------------------------------------------------
-
-                elif (
-                    action_type
-                    == "isolate_host"
-                ):
-
-                    result = self.isolate_host(
-                        wazuh_agent_id,
-                        incident.incident_id
-                    )
-
-                # ------------------------------------------------
-                # DISABLE ACCOUNT
-                # ------------------------------------------------
-
-                elif (
-                    action_type
-                    == "disable_account"
-                    and username
-                ):
-
-                    result = self.disable_account(
-                        username,
-                        ti_confidence
-                    )
-
-                # ------------------------------------------------
-                # KILL PROCESS
-                # ------------------------------------------------
-
-                elif (
-                    action_type
-                    == "kill_process"
-                    and malicious_process
-                    and target_vm_ip
-                ):
-
-                    result = self.kill_process(
-                        target_vm_ip,
-                        malicious_process
-                    )
-
-                # ------------------------------------------------
-                # UNKNOWN ACTION
-                # ------------------------------------------------
-
-                else:
-
-                    result = {
-                        "action":
-                            action_type
-                            or "unknown",
-                        "success": False,
-                        "error": (
-                            "Unrecognized or "
-                            "unsupported action "
-                            "for this incident context"
-                        )
-                    }
-
-            actions_taken.append(
-                result
-            )
-
-            if not result.get(
-                "success",
-                False
-            ):
-
-                overall_success = False
-
-                if result.get("error"):
-
-                    errors.append(
-                        f"{result.get('action')}: "
-                        f"{result['error']}"
-                    )
-
-        # ========================================================
-        # FINAL RESULT
-        # ========================================================
-
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Actions completed: "
-            f"{len(actions_taken)}"
-        )
-
-        print(
-            f"[{AGENT_RESPONSE}] "
-            f"Overall success: "
-            f"{overall_success}"
-        )
-
-        agent_result = AgentResult(
-            task_id=task_id,
-            agent_name=AGENT_RESPONSE,
-            success=overall_success,
-            output={
-                "incident_id":
-                    incident.incident_id,
-                "actions_taken":
-                    actions_taken,
-                "actions_count":
-                    len(actions_taken)
+        failures = [a for a in actions_taken if not a.get("success") and not a.get("skipped")]
+        executed = [a for a in actions_taken if a.get("success")]
+        return {
+            "task_id": task_id,
+            "success": not failures,
+            "output": {
+                "incident_id": incident_id,
+                "requested_action": task.get("action"),
+                "approval": approval,
+                "target_vm": victim.get("name") if victim else None,
+                "actions_taken": actions_taken,
+                "actions_count": len(executed),
+                "skipped_count": sum(1 for a in actions_taken if a.get("skipped")),
+                "escalate": any(a.get("escalate") for a in actions_taken),
             },
-            error_message=(
-                "; ".join(errors)
-                if errors
-                else None
-            ),
-            timestamp=datetime.now(
-                timezone.utc
-            )
-        )
-
-        return agent_result.model_dump()
-
-    # ============================================================
-    # MAIN
-    # ============================================================
+            "error_message": "; ".join(f"{a['action']}: {a.get('error')}" for a in failures) or None,
+        }
 
 
 if __name__ == "__main__":
-
     agent = ResponseAgent()
     agent.run()

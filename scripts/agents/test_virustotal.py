@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VT_API_KEY = os.getenv("VT_API_KEY", "")
+VT_API_KEY = os.getenv("VIRUSTOTAL_API_KEY") or os.getenv("VT_API_KEY", "")
 
 if not VT_API_KEY:
     print("ERROR: VT_API_KEY not set in .env file")

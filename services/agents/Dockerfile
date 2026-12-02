@@ -1,16 +1,18 @@
-FROM python:3.13-slim
+# Build context = repository ROOT (see docker-compose.yml).
+# One image, six containers: the compose `command:` picks the agent module.
+FROM python:3.12-slim
 
 WORKDIR /app
 
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
 
-# Paths are relative to the REPO ROOT (build context), not to this folder
 COPY services/agents/requirements.txt .
-
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY services/agents/agents ./agents
 COPY shared ./shared
+COPY services/agents/agents ./agents
+COPY services/agents/tests ./tests
 
 CMD ["python", "-m", "agents.triage_agent"]

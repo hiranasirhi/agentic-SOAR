@@ -26,7 +26,11 @@ import os
 import pandas as pd
 import psycopg2
 
-PG_DSN = os.environ["POSTGRES_DSN"]
+PG_DSN = os.environ.get("POSTGRES_DSN") or (
+    f"host={os.environ.get('POSTGRES_HOST', 'postgres')} port={os.environ.get('POSTGRES_PORT', '5432')} "
+    f"dbname={os.environ.get('POSTGRES_DB', 'soar_db')} user={os.environ.get('POSTGRES_USER', 'soar_user')} "
+    f"password={os.environ.get('POSTGRES_PASSWORD', '')}"
+)
 
 
 def load_runs(run_batch_id: str) -> pd.DataFrame:

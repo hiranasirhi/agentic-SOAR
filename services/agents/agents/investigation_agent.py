@@ -2,6 +2,8 @@
 
 from agents.base_agent import BaseAgent
 from shared.constants import AGENT_INVESTIGATION
+from shared import settings
+import ipaddress
 from opensearchpy import OpenSearch
 import requests
 import time
@@ -17,30 +19,29 @@ class InvestigationAgent(BaseAgent):
     def __init__(self):
         super().__init__(AGENT_INVESTIGATION)
 
-        # VirusTotal
-        self.vt_api_key = os.getenv("VT_API_KEY", "")
+        # VirusTotal (VIRUSTOTAL_API_KEY; VT_API_KEY still accepted)
+        self.vt_api_key = settings.env("VIRUSTOTAL_API_KEY", "VT_API_KEY", default="")
 
         # MISP
-        self.misp_url = os.getenv("MISP_URL", "")
-        self.misp_api_key = os.getenv("MISP_API_KEY", "")
+        self.misp_url = settings.env("MISP_URL", default="").rstrip("/")
+        self.misp_api_key = settings.env("MISP_API_KEY", default="")
 
-        # OpenSearch / Wazuh
-        host = os.getenv("ELASTICSEARCH_URL", "https://localhost:9200")
-        host = host.replace("https://", "").replace("http://", "")
-
+        # OpenSearch: the soar-events index written by es-writer lives on
+        # the Wazuh indexer (ELASTICSEARCH_URL, e.g. https://192.168.56.10:9200)
+        es_url = settings.env("ELASTICSEARCH_URL", "WAZUH_INDEXER_URL", default="https://localhost:9200")
+        if "://" not in es_url:
+            es_url = "https://" + es_url
         self.es = OpenSearch(
-            hosts=[{
-                "host": host.split(":")[0],
-                "port": int(host.split(":")[1])
-            }],
+            hosts=[es_url],
             http_auth=(
-                os.getenv("ELASTICSEARCH_USER", "admin"),
-                os.getenv("ELASTICSEARCH_PASS", "admin")
+                settings.env("ELASTICSEARCH_USER", "WAZUH_INDEXER_USER", default="admin"),
+                settings.env("ELASTICSEARCH_PASS", "WAZUH_INDEXER_PASS", default="admin"),
             ),
-            use_ssl=True,
             verify_certs=False,
-            ssl_show_warn=False
+            ssl_show_warn=False,
+            timeout=15,
         )
+        self.es_index = settings.env("SOAR_EVENTS_INDEX", "ES_INDEX", default="soar-events")
 
         # VirusTotal rate limiting
         self.vt_last_call = 0
@@ -262,7 +263,7 @@ class InvestigationAgent(BaseAgent):
             print(f"[{AGENT_INVESTIGATION}] Building timeline for {source_ip} (last {hours}h)")
 
             response = self.es.search(
-                index="soar-events",
+                index=self.es_index,
                 body={
                     "query": {
                         "bool": {
@@ -320,7 +321,7 @@ class InvestigationAgent(BaseAgent):
             print(f"[{AGENT_INVESTIGATION}] Checking lateral movement for user: {username}")
 
             response = self.es.search(
-                index="soar-events",
+                index=self.es_index,
                 body={
                     "query": {
                         "bool": {
@@ -385,7 +386,17 @@ class InvestigationAgent(BaseAgent):
         print(f"\n[{AGENT_INVESTIGATION}] Investigating incident {incident_id}")
         print(f"[{AGENT_INVESTIGATION}] Source IP: {source_ip}")
 
-        vt_result = self.query_virustotal(source_ip) if source_ip else {"detection_ratio": 0, "reputation": "UNKNOWN"}
+        try:
+            is_private = ipaddress.ip_address(source_ip).is_private if source_ip else True
+        except ValueError:
+            is_private = True
+        # VirusTotal knows nothing about RFC1918 lab addresses - save the
+        # 4 req/min quota for public IPs. MISP is still asked (lab IOCs).
+        if source_ip and not is_private:
+            vt_result = self.query_virustotal(source_ip)
+        else:
+            vt_result = {"source": "virustotal", "skipped": "private or missing IP",
+                         "detection_ratio": 0, "reputation": "UNKNOWN"}
         misp_result = self.query_misp(source_ip) if source_ip else {"found": False, "threat_level": "NONE"}
         ti_confidence = self.calculate_ti_confidence(vt_result, misp_result)
         timeline = self.build_attack_timeline(source_ip)

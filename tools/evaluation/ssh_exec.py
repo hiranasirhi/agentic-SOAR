@@ -14,10 +14,10 @@ is used as long as this function returns (exit_status, stdout, stderr)).
 import os
 import paramiko
 
-SSH_KEY_PATH = os.environ["SSH_KEY_PATH"]
+SSH_KEY_PATH = os.environ.get("SSH_KEY_PATH") or os.environ.get("VM_SSH_KEY_PATH", "/app/ssh/id_ed25519")
 SSH_PORT = int(os.environ.get("SSH_PORT", "22"))
 SSH_TIMEOUT_SECONDS = int(os.environ.get("SSH_TIMEOUT_SECONDS", "30"))
-SSH_USER = os.environ.get("SSH_USER", "atomicred")
+SSH_USER = os.environ.get("ATOMIC_SSH_USER") or os.environ.get("VM_SSH_USER", "atomicred")
 
 
 def _ssh_run(host: str, user: str, command: str, timeout: int = SSH_TIMEOUT_SECONDS):
