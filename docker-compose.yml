@@ -284,7 +284,7 @@ services:
     image: protego-orchestrator:latest
     container_name: protego-orchestrator
     ports:
-      - "8000:8000"
+      - "${ORCHESTRATOR_BIND:-127.0.0.1}:8000:8000"
     environment:
       <<: *app-env
       CHROMADB_PATH: /data/chromadb_store
@@ -373,10 +373,12 @@ services:
     build: { context: ., dockerfile: services/dashboard_api/Dockerfile }
     container_name: dashboard-api
     ports:
-      - "8001:8001"
+      - "${DASHBOARD_BIND:-127.0.0.1}:8001:8001"
     environment:
       <<: *app-env
     depends_on:
+      kafka:
+        condition: service_healthy
       redis:
         condition: service_healthy
       db-migrate:

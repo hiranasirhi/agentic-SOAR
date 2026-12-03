@@ -76,5 +76,5 @@ docker exec kafka kafka-topics --list --bootstrap-server kafka:29092
 
 Write-Host "`nPROTEGO is up." -ForegroundColor Green
 Write-Host "  Orchestrator API : http://localhost:8000/docs"
-Write-Host "  Dashboard API    : http://localhost:8001/docs"
+Write-Host "  Dashboard        : http://localhost:8001"
 Write-Host "  Logs             : docker compose logs -f orchestrator triage response"

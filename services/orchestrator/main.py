@@ -6,6 +6,7 @@
 import asyncio
 import json
 import os
+import sys
 import threading
 import time
 import traceback
@@ -13,18 +14,15 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-from typing import Optional
-
 import redis
 import psycopg2
-import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from kafka import KafkaConsumer
 from pydantic import ValidationError
 
-from orchestrator import memory
+from orchestrator import memory, workflow
 from orchestrator.react_engine import run_react_loop, resume_checkpoint
 from orchestrator.memory import (
     store_incident,
@@ -42,17 +40,13 @@ from shared.constants import (
     TOPIC_INCIDENTS,
 )
 from shared.models import TaskPlan, AgentResult
-from shared import settings
+from shared import approvals, settings
+from shared.notifications import emit
+from shared.redact import redact
 
 
 class ResumeCheckpointRequest(BaseModel):
     incident_id: str
-
-
-class ApprovalDecision(BaseModel):
-    analyst: str = "analyst"
-    comment: str = ""
-
 
 
 # ============================================
@@ -73,13 +67,6 @@ DEBUG_DISPATCH = os.getenv("ORCHESTRATOR_DEBUG_DISPATCH", "0") == "1"
 # behind it. Now each message is handed off to a worker pool instead.
 INCIDENT_WORKER_COUNT = int(os.getenv("ORCHESTRATOR_INCIDENT_WORKERS", "4"))
 
-# Human-in-the-loop: how long a severity 9-10 plan waits for an analyst
-# before its response/containment tasks are abandoned (marked failed with
-# reason approval_timeout) so notification can still report the incident.
-APPROVAL_TIMEOUT_SECONDS = int(os.getenv("APPROVAL_TIMEOUT_SECONDS", "900"))
-SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL", "")
-DASHBOARD_URL = os.getenv("DASHBOARD_URL", "http://localhost:8001")
-
 # ============================================
 # FASTAPI APPLICATION
 # ============================================
@@ -89,6 +76,7 @@ app = FastAPI(
     description="Autonomous Security Incident Response Orchestrator",
     version="1.0.0",
 )
+app.include_router(workflow.router)
 
 @app.post("/checkpoints/resume")
 def resume_checkpoint_endpoint(request: ResumeCheckpointRequest):
@@ -625,7 +613,7 @@ def stale_task_recovery_loop():
     while True:
         try:
             _recover_stale_tasks()
-            _approval_timeout_sweep()
+            workflow.sweep()
         except Exception as e:
             print(
                 f"[RECOVERY] loop error: {e}"
@@ -651,6 +639,7 @@ def inflight_recovery_on_startup():
 
 @app.on_event("startup")
 def startup():
+    workflow.install(sys.modules[__name__])
     threading.Thread(target=kafka_listener, daemon=True).start()
     threading.Thread(target=stale_task_recovery_loop, daemon=True).start()
     # Load the embedding model / open ChromaDB off the request path
@@ -828,7 +817,9 @@ def _finalize_and_dispatch(incident: dict, task_plan: dict, planner: str = "lang
     redis_client.sadd("active_taskplans", incident_id)
 
     if task_plan.get("approval_required"):
-        _open_approval_gate(incident, task_plan)
+        # The request itself opens after triage and investigation
+        # (workflow.advance). Until then the dispatcher holds the tasks.
+        _pg_execute("UPDATE incidents SET approval_required = TRUE WHERE incident_id = %s", (incident_id,))
 
     _update_incident_status(incident_id, "dispatched")
     _record_decision_log(incident, task_plan, planner)
@@ -900,75 +891,8 @@ def _resume_incident(incident_id: str) -> dict:
 # HUMAN-IN-THE-LOOP APPROVAL
 # ============================================
 
-def _approval_state(incident_id: str) -> dict:
-    raw = redis_client.get(f"approval:{incident_id}")
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw)
-    except Exception:
-        # Legacy value written by the old /approve endpoint
-        return {"status": "approved" if raw in ("approved", "1", "true") else str(raw)}
-
-
 def _set_approval_state(incident_id: str, state: dict):
     redis_client.setex(f"approval:{incident_id}", 86400 * 7, json.dumps(state, default=str))
-
-
-def _open_approval_gate(incident: dict, task_plan: dict):
-    incident_id = incident["incident_id"]
-    if _approval_state(incident_id).get("status") in ("approved", "rejected"):
-        return
-    gated = [
-        {"task_id": a["task_id"], "agent": a["agent"], "action": a.get("action")}
-        for a in task_plan.get("actions", [])
-        if a.get("agent") in APPROVAL_GATED_AGENTS
-    ]
-    state = {
-        "status": "pending",
-        "requested_at": datetime.now().isoformat(),
-        "expires_at": time.time() + APPROVAL_TIMEOUT_SECONDS,
-        "severity": task_plan.get("severity"),
-        "reasoning_summary": task_plan.get("reasoning_summary"),
-        "gated_actions": gated,
-    }
-    _set_approval_state(incident_id, state)
-    redis_client.sadd("approvals:pending", incident_id)
-    _pg_execute(
-        "UPDATE incidents SET approval_required = TRUE, approval_status = 'pending' "
-        "WHERE incident_id = %s",
-        (incident_id,),
-    )
-    _slack(
-        f":rotating_light: *Approval required* for {incident_id} "
-        f"(severity {task_plan.get('severity')}, "
-        f"{incident.get('rule_description', 'unknown rule')}).\n"
-        f"Held actions: {', '.join(g['agent'] + ':' + str(g['action']) for g in gated) or 'none'}\n"
-        f"Approve or reject in the dashboard: {DASHBOARD_URL} "
-        f"(auto-abandon in {APPROVAL_TIMEOUT_SECONDS // 60} min)"
-    )
-    print(f"[APPROVAL] Gate opened for {incident_id}: {len(gated)} action(s) held")
-
-
-def _decide_approval(incident_id: str, decision: str, analyst: str, comment: str) -> dict:
-    state = _approval_state(incident_id) or {}
-    state.update({
-        "status": decision,
-        "decided_by": analyst,
-        "comment": comment,
-        "decided_at": datetime.now().isoformat(),
-    })
-    _set_approval_state(incident_id, state)
-    redis_client.srem("approvals:pending", incident_id)
-    _pg_execute(
-        "UPDATE incidents SET approval_status = %s, approval_decided_at = NOW() "
-        "WHERE incident_id = %s",
-        (decision, incident_id),
-    )
-    if decision != "approved":
-        _abandon_gated_tasks(incident_id, reason=f"approval_{decision}")
-    print(f"[APPROVAL] {incident_id} -> {decision} by {analyst}")
-    return state
 
 
 def _abandon_gated_tasks(incident_id: str, reason: str):
@@ -1037,20 +961,6 @@ def _cascade_failures(incident_id: str):
             changed = True
 
 
-def _approval_blocks(incident_id: str, plan: dict, agent_name: str) -> bool:
-    """True while an approval-gated task must not be handed to an agent."""
-    if agent_name not in APPROVAL_GATED_AGENTS or not plan.get("approval_required"):
-        return False
-    state = _approval_state(incident_id)
-    status = state.get("status", "pending")
-    if status == "approved":
-        return False
-    if status == "pending" and time.time() > float(state.get("expires_at") or 0):
-        _decide_approval(incident_id, "timeout", "system", "approval window expired")
-        _slack(f":warning: Approval for {incident_id} timed out - response/containment abandoned, escalate manually.")
-    return True
-
-
 # ============================================
 # SMALL HELPERS (Postgres / Slack / audit)
 # ============================================
@@ -1068,16 +978,6 @@ def _pg_execute(sql: str, params: tuple = ()) -> bool:
         return False
     finally:
         connection.close()
-
-
-def _slack(text: str):
-    if not SLACK_WEBHOOK_URL:
-        print(f"[SLACK disabled] {text}")
-        return
-    try:
-        requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=5)
-    except Exception as e:
-        print(f"[SLACK] post failed: {e}")
 
 
 def _record_decision_log(incident: dict, task_plan: dict, planner: str):
@@ -1273,6 +1173,18 @@ def _ensure_required_agent_tasks(task_plan: dict, incident: dict) -> dict:
                 "depends_on": containment_dependencies,
             }
             actions.append(containment)
+
+    # Whatever the LLM planned, nothing is changed before triage and
+    # investigation have reported (their findings decide if it may run), and
+    # those two never wait for anything that comes later.
+    first = [i for i in (triage_id, (find_agent(AGENT_INVESTIGATION) or {}).get("task_id")) if i]
+    for a in actions:
+        if a.get("agent") in APPROVAL_GATED_AGENTS:
+            a["depends_on"] = list(dict.fromkeys(list(a.get("depends_on") or []) + first))
+        elif a.get("agent") == AGENT_TRIAGE:
+            a["depends_on"] = []
+        elif a.get("agent") == AGENT_INVESTIGATION:
+            a["depends_on"] = [triage_id]
 
     # --------------------------------------------------
     # NOTIFICATION
@@ -1526,6 +1438,9 @@ def _cleanup_finished_plan(incident_id: str, plan: dict):
             incident_id,
             "closed"
         )
+        outcome = "; ".join(f"{a.get('agent')}: {a.get('final_status')}" for a in archived_plan["actions"])
+        emit(f"closed:{incident_id}", "incident_closed", f"Incident closed: {incident_id}",
+             text=f"PROTEGO finished this incident. {outcome}", incident_id=incident_id, slack=False)
 
         if not closed_updated:
             print(
@@ -1686,6 +1601,15 @@ def _recover_stale_tasks():
             f"age={age:.0f}s "
             f"running->pending"
         )
+        _announce_requeue(task_id, f"no result after {age:.0f}s", int(claimed_at))
+
+
+def _announce_requeue(task_id: str, why: str, marker):
+    incident_id, action = _resolve_task(task_id)
+    emit(f"requeue:{task_id}:{marker}", "task_requeued", "A task was put back in the queue",
+         [("Agent", (action or {}).get("agent")), ("Task", (action or {}).get("action")),
+          ("Incident", incident_id), ("Why", why)], incident_id=incident_id)
+
 
 DISPATCH_DEBUG = os.getenv("DISPATCH_DEBUG", "false").lower() in ("1", "true", "yes")
 
@@ -2107,6 +2031,7 @@ def get_agent_tasks(agent_name: str):
                         f"incident={incident_id} "
                         f"agent={agent_name}"
                     )
+                    _announce_requeue(task_id, "the agent's lease ran out", int(time.time() // 300))
 
                 else:
 
@@ -2121,8 +2046,9 @@ def get_agent_tasks(agent_name: str):
             if status != "pending":
                 continue
 
-            # Human-in-the-loop gate for severity 9-10 plans
-            if _approval_blocks(incident_id, plan, agent_name):
+            # Human approval gate (checked again right before the claim)
+            if agent_name in APPROVAL_GATED_AGENTS and not workflow.permitted(
+                    incident_id, task_id, agent_name, action.get("action"))[0]:
                 continue
 
             candidate_tasks.append(
@@ -2362,6 +2288,14 @@ def get_agent_tasks(agent_name: str):
         if not dependencies_ready:
             continue
 
+        approved_entry = None
+        if agent_name in APPROVAL_GATED_AGENTS:
+            allowed, fresh_plan, approved_entry = workflow.permitted(
+                incident_id, task_id, agent_name, action.get("action"))
+            if not allowed:
+                continue
+            plan = fresh_plan
+
         # --------------------------------------------------------
         # Atomically claim the task
         # --------------------------------------------------------
@@ -2410,7 +2344,7 @@ def get_agent_tasks(agent_name: str):
         task["incident_id"] = incident_id
         task["severity"] = plan.get("severity")
         task["approval_required"] = bool(plan.get("approval_required"))
-        task["approval_status"] = _approval_state(incident_id).get("status") if plan.get("approval_required") else None
+        task["approval_status"] = "approved" if approved_entry else None
         task["reasoning_summary"] = plan.get("reasoning_summary")
 
         incident_data = redis_client.get(
@@ -2611,11 +2545,24 @@ def receive_result(result: dict):
         raise HTTPException(status_code=422, detail=f"Invalid result schema: {e}")
 
     task_status = "completed" if validated.success else "failed"
+    incident_id, action = _resolve_task(validated.task_id)
+    if action and action.get("agent") != validated.agent_name:
+        raise HTTPException(status_code=409, detail="This task belongs to another agent.")
+    previous = redis_client.get(f"task_status:{validated.task_id}")
+    if action and action.get("agent") in APPROVAL_GATED_AGENTS and previous == "failed":
+        # Rejected or abandoned meanwhile: a late result must not revive it.
+        raise HTTPException(status_code=409, detail="This task was already stopped.")
+
+    if incident_id and validated.agent_name == AGENT_TRIAGE and validated.success and previous != "completed":
+        # Before the task counts as completed, so that nothing depending on
+        # triage can start without the approval it may demand.
+        _merge_into_incident_context(incident_id, AGENT_TRIAGE, validated.output)
+        workflow.apply_triage(incident_id, validated.output)
+
     redis_client.setex(f"result:{validated.task_id}", 86400, validated.json())
     redis_client.setex(f"task_status:{validated.task_id}", 86400, task_status)
     redis_client.delete(f"task_claimed_at:{validated.task_id}")
 
-    incident_id, action = _resolve_task(validated.task_id)
     incident_id = incident_id or result.get("incident_id")
     action_name = (action or {}).get("action", "unknown")
 
@@ -2649,6 +2596,12 @@ def receive_result(result: dict):
                 validated.error_message,
             ),
         )
+        if validated.agent_name in APPROVAL_GATED_AGENTS:
+            _announce_response(incident_id, validated, action_name)
+        try:
+            workflow.advance(incident_id)
+        except Exception as e:
+            print(f"[RESULT] workflow step for {incident_id} will be retried: {redact(e)}")
     else:
         print(f"[RESULT] WARNING: no incident for task={validated.task_id}; Redis state still stored")
 
@@ -2658,6 +2611,30 @@ def receive_result(result: dict):
         "incident_id": incident_id,
         "status": task_status,
     }
+
+
+def _announce_response(incident_id: str, result: AgentResult, action_name: str):
+    out = result.output or {}
+    if str(result.error_message or "").startswith("approval_"):
+        return
+    done = [a for a in out.get("actions_taken") or [] if a.get("success")]
+    skipped = out.get("skipped") or (out.get("actions_taken") and not done and result.success)
+    title = ("Response skipped by the safety rules" if skipped else
+             "Response executed" if result.success else "Response FAILED")
+    what = ", ".join(f"{a.get('action')} on {a.get('target_vm') or a.get('username') or '-'}" for a in done)
+    why = result.error_message or out.get("reason") or ("; ".join(
+        str(a.get("reason")) for a in out.get("actions_taken") or [] if a.get("skipped")) or None)
+    emit(f"response:{result.task_id}:{'ok' if result.success else 'failed'}",
+         "response_executed" if result.success else "response_failed", f"{title}: {incident_id}",
+         [("Incident", incident_id), ("Agent", result.agent_name), ("Action", action_name),
+          ("Done", what or (f"{out['vms_contained']} VMs" if out.get("vms_contained") else None)),
+          ("Not done because", why)],
+         incident_id=incident_id)
+    if out.get("escalate"):
+        emit(f"response:{result.task_id}:escalate", "human_escalation", f"A person must decide: {incident_id}",
+             [("Agent", result.agent_name), ("Action", action_name)],
+             text="The agent refused an action because the threat intelligence is too weak.",
+             incident_id=incident_id)
 
 
 # ============================================
@@ -2674,81 +2651,33 @@ def get_incident_context(incident_id: str):
 
 
 # ============================================
-# INCIDENT APPROVAL (human-in-the-loop, severity 9-10)
+# INCIDENT APPROVAL (decisions: orchestrator/workflow.py, /api/v1/approvals)
 # ============================================
 
-def _require_incident(incident_id: str):
-    if not (redis_client.exists(f"incident:{incident_id}")
-            or redis_client.exists(f"taskplan_archive:{incident_id}")):
-        raise HTTPException(status_code=404, detail="Incident not found")
-
-
 @app.post("/incidents/{incident_id}/approve")
-def approve_incident(incident_id: str, decision: Optional[ApprovalDecision] = None):
-    """Analyst approves: held Response/Containment tasks are released."""
-    _require_incident(incident_id)
-    decision = decision or ApprovalDecision()
-    state = _decide_approval(incident_id, "approved", decision.analyst, decision.comment)
-    return {"incident_id": incident_id, "approved": True, "approval": state}
-
-
 @app.post("/incidents/{incident_id}/reject")
-def reject_incident(incident_id: str, decision: Optional[ApprovalDecision] = None):
-    """Analyst rejects: held tasks are abandoned (never executed);
-    Notification still runs and reports the decision."""
-    _require_incident(incident_id)
-    decision = decision or ApprovalDecision()
-    state = _decide_approval(incident_id, "rejected", decision.analyst, decision.comment)
-    return {"incident_id": incident_id, "approved": False, "approval": state}
+def decide_old(incident_id: str):
+    """Removed: it accepted a decision from anyone."""
+    raise HTTPException(status_code=410, detail="Use /api/v1/approvals/{approval_id}/approve or /reject.")
 
 
 @app.get("/incidents/{incident_id}/approval_status")
 def get_approval_status(incident_id: str):
-    """Polled by Response/Containment agents as a second safety check."""
-    state = _approval_state(incident_id)
+    """Second safety check by Response/Containment, read from PostgreSQL."""
+    try:
+        row = approvals.latest(incident_id)
+    except Exception as e:
+        print(f"[APPROVAL] status check failed: {redact(e)}")
+        raise HTTPException(status_code=503, detail="approval store unavailable")
     plan_raw = redis_client.get(f"taskplan:{incident_id}") or redis_client.get(f"taskplan_archive:{incident_id}")
-    required = bool(json.loads(plan_raw).get("approval_required")) if plan_raw else False
-    status = state.get("status") or ("pending" if required else "not_required")
-    return {
-        "incident_id": incident_id,
-        "approval_required": required,
-        "status": status,
-        "approved": status in ("approved", "not_required"),
-        **{k: v for k, v in state.items() if k != "status"},
-    }
-
-
-@app.get("/approvals/pending")
-def list_pending_approvals():
-    items = []
-    for incident_id in sorted(redis_client.smembers("approvals:pending")):
-        state = _approval_state(incident_id)
-        if state.get("status") != "pending":
-            redis_client.srem("approvals:pending", incident_id)
-            continue
-        incident_raw = redis_client.get(f"incident:{incident_id}")
-        incident = json.loads(incident_raw) if incident_raw else {}
-        items.append({
-            "incident_id": incident_id,
-            "rule_description": incident.get("rule_description"),
-            "source_ip": incident.get("source_ip"),
-            "destination_ip": incident.get("destination_ip"),
-            "hostname": incident.get("hostname"),
-            "mitre_technique": incident.get("mitre_technique"),
-            **state,
-            "seconds_left": max(0, int(float(state.get("expires_at") or 0) - time.time())),
-        })
-    return {"pending": items}
-
-
-def _approval_timeout_sweep():
-    """Expire approvals even if no gated agent is polling."""
-    for incident_id in list(redis_client.smembers("approvals:pending")):
-        state = _approval_state(incident_id)
-        if state.get("status") == "pending" and time.time() > float(state.get("expires_at") or 0):
-            _decide_approval(incident_id, "timeout", "system", "approval window expired")
-            _slack(f":warning: Approval for {incident_id} timed out - response/containment "
-                   f"abandoned, escalate manually.")
+    required = bool(row) or (bool(json.loads(plan_raw).get("approval_required")) if plan_raw else True)
+    if not row:
+        return {"incident_id": incident_id, "approval_required": required, "approved": not required,
+                "status": "pending" if required else "not_required"}
+    ok = row["status"] == approvals.APPROVED and bool(row["released_at"]) and approvals.intact(row)
+    return {"incident_id": incident_id, "approval_required": True, "approved": ok,
+            "status": approvals.LEGACY[row["status"]], "approval_id": str(row["approval_id"]),
+            "action_hash": row["action_hash"], "action_parameters": row["action_parameters"]}
 
 
 # ============================================

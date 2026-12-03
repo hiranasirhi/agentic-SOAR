@@ -18,6 +18,7 @@ from langchain_ollama import OllamaLLM
 from dotenv import load_dotenv
 
 from shared import settings
+from shared.notifications import emit
 
 from shared.constants import (
     AGENT_LEARNING,
@@ -317,6 +318,9 @@ class LearningAgent:
             finally:
                 conn.close()
             print(f"[learning] metrics {incident_id}: MTTD={mttd}s MTTR={mttr}s FP={false_positive}")
+            emit(f"learned:{incident_id}", "incident_learned", "Metrics recorded",
+                 [("Time to detect (s)", mttd), ("Time to respond (s)", mttr), ("False alarm", false_positive)],
+                 incident_id=incident_id, slack=False)
         except Exception as e:
             print(f"[learning] Could not write metrics for {incident_id}: {e}")
 

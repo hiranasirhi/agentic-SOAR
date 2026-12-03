@@ -21,6 +21,8 @@ from shared.constants import (
 
 from shared.models import AgentResult
 from shared import settings
+from shared.redact import redact
+from shared.response_plan import action_hash
 
 
 load_dotenv()
@@ -1007,6 +1009,38 @@ class BaseAgent(ABC):
                 )
 
             return []
+
+    # ================================================================
+    # HUMAN APPROVAL (second check; the orchestrator gates dispatch first)
+    # ================================================================
+
+    def confirm_approval(self, task: dict) -> tuple:
+        """(may_act, status, parameters). When an approval is needed, the
+        parameters are the ones the analyst approved and this agent must use
+        them. Any doubt (no answer, wrong hash, unknown task) means no."""
+        if not task.get("approval_required"):
+            return True, "not_required", None
+        try:
+            r = requests.get(
+                f"{self.orchestrator_url}/incidents/{task.get('incident_id')}/approval_status",
+                timeout=10,
+            )
+            r.raise_for_status()
+            state = r.json()
+        except Exception as e:
+            print(f"[{self.agent_name}] approval check failed: {redact(e)}")
+            return False, "unconfirmed", None
+        if not state.get("approved"):
+            return False, state.get("status", "pending"), None
+        actions = state.get("action_parameters") or {}
+        if action_hash(actions) != state.get("action_hash"):
+            return False, "tampered", None
+        entry = next((a for a in actions.get("actions", [])
+                      if a.get("task_id") == task.get("task_id")
+                      and a.get("agent") == self.agent_name), None)
+        if entry is None:
+            return False, "not_in_approval", None
+        return True, "approved", entry["parameters"]
 
     # ================================================================
     # ABSTRACT TASK EXECUTION

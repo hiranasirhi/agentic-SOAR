@@ -36,12 +36,10 @@ from datetime import datetime, timezone
 
 sys.stdout.reconfigure(line_buffering=True)
 
-import requests
 from kafka import KafkaAdminClient, KafkaConsumer, KafkaProducer
 from kafka.structs import TopicPartition
 
 KAFKA_BROKER = os.environ.get("KAFKA_BOOTSTRAP_SERVERS") or os.environ.get("KAFKA_BROKER", "kafka:29092")
-SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL", "")
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "60"))
 LAG_THRESHOLD = int(os.environ.get("LAG_THRESHOLD", "100"))
 HEARTBEAT_SLA_SECONDS = int(os.environ.get("HEARTBEAT_SLA_SECONDS", "30"))
@@ -58,6 +56,8 @@ TOPIC_GROUP_PAIRS = [
         "incidents:protego-orchestrator,failed-events:dlq-handler-group",
     ).split(",") if pair
 ]
+
+from shared import slack_client
 
 _last_slack_alert = {}
 
@@ -91,12 +91,7 @@ def alert_slack(key: str, message: str):
         return
     _last_slack_alert[key] = now
     print(f"[PIPELINE-MONITOR] ALERT {message}")
-    if not SLACK_WEBHOOK_URL:
-        return
-    try:
-        requests.post(SLACK_WEBHOOK_URL, json={"text": message}, timeout=5)
-    except requests.exceptions.RequestException as e:
-        print(f"[PIPELINE-MONITOR] Slack post failed: {e}")
+    slack_client.post(slack_client.build("human_escalation", "Pipeline problem", [], message))
 
 
 def resolve_ok(key: str):

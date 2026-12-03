@@ -27,12 +27,12 @@ from datetime import datetime
 import psycopg2
 import psycopg2.extras
 import redis
-import requests
 
 sys.stdout.reconfigure(line_buffering=True)
 sys.path.insert(0, "/app")
 
 from shared import settings
+from shared.notifications import emit
 from shared.lab import find_vm, find_vm_for_target, load_inventory, ssh_exec
 
 VERIFY_INTERVAL_SECONDS = settings.env_int("VERIFY_INTERVAL_SECONDS", default=10)
@@ -41,7 +41,6 @@ VERIFY_RECHECK_SECONDS = settings.env_int("VERIFY_RECHECK_SECONDS", default=300)
 VERIFY_LDAP = settings.env_bool("VERIFY_LDAP", default=bool(settings.env("AD_SERVER")))
 AUTO_REAPPLY = settings.env_bool("VERIFY_AUTO_REAPPLY", default=True)
 MONITOR_VM_NAME = settings.env("MONITOR_VM_NAME", default="")
-SLACK_WEBHOOK_URL = settings.env("SLACK_WEBHOOK_URL", default="")
 
 AD_SERVER = settings.env("AD_SERVER", default="")
 AD_BIND_USER = settings.env("AD_BIND_USER", "AD_USER", default="")
@@ -216,9 +215,6 @@ def reapply(row: dict, expected: dict) -> str:
 
 
 def escalate(row: dict, reason: str):
-    msg = (f":rotating_light: PROTEGO verification: drift persists after re-apply\n"
-           f"incident={row['incident_id']} check={row['check_type']} target={row['target']}\n"
-           f"reason: {reason}")
     print(f"[VERIFICATION] ESCALATE {row['incident_id']} {row['check_type']} {row['target']}")
     try:
         redis_client.publish(DRIFT_ALERT_CHANNEL, json.dumps({
@@ -228,11 +224,10 @@ def escalate(row: dict, reason: str):
         }))
     except Exception as e:
         print(f"[VERIFICATION] Redis publish failed: {e}")
-    if SLACK_WEBHOOK_URL:
-        try:
-            requests.post(SLACK_WEBHOOK_URL, json={"text": msg}, timeout=5)
-        except Exception as e:
-            print(f"[VERIFICATION] Slack failed: {e}")
+    emit(f"verify:{row['id']}:retry_limit", "retry_limit", f"Response did not stay in place: {row['incident_id']}",
+         [("Incident", row["incident_id"]), ("Check", row["check_type"]), ("Target", row["target"]),
+          ("Retries used", row.get("reapply_count") or 0), ("Problem", reason)],
+         "The automatic retry limit is reached. A person must handle it.", incident_id=row["incident_id"])
 
 
 def record_healing(row: dict, event_type: str, summary: str):
@@ -332,6 +327,9 @@ def run_cycle():
                 note = reapply(row, expected)
                 reapplied = True
                 reason = f"{reason}; {note}"
+                emit(f"verify:{row['id']}:drift", "verification_failed", f"Verification failed: {row['incident_id']}",
+                     [("Incident", row["incident_id"]), ("Check", row["check_type"]), ("Target", row["target"]),
+                      ("Problem", result["reason"]), ("Action", note)], incident_id=row["incident_id"])
                 record_healing(row, "drift_reapplied", f"{row['check_type']} {row['target']}: {note}")
                 print(f"[VERIFICATION] DRIFT (check #{check_no}) {row['incident_id']} "
                       f"{row['check_type']} {row['target']} -> {note}")
@@ -348,6 +346,12 @@ def run_cycle():
 
         try:
             record_result(row["id"], result["ok"], reason, reapplied, escalated)
+            # The scheduled checks, and any change of outcome, go on the case.
+            if check_no <= 3 or result["ok"] != row.get("last_check_ok"):
+                outcome = {True: "in place", False: "NOT in place", None: "could not be verified"}[result["ok"]]
+                emit(f"verify:{row['id']}:check:{check_no}", "verification_result",
+                     f"Verification {check_no}: {row['check_type']} on {row['target']} {outcome}",
+                     [("Detail", reason)], incident_id=row["incident_id"], slack=False)
         except Exception as e:
             print(f"[VERIFICATION] Could not record result for row {row['id']}: {e}")
 

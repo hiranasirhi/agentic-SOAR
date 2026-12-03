@@ -21,7 +21,8 @@ Safety rules (proposal §7.3 hard rules):
     never block PROTECTED_IPS or any VM in VM_INVENTORY  (shared.lab)
   * never disable an account when TI confidence is NULL or < 0.5
   * severity 9-10 plans only run after a human approved them (the
-    orchestrator holds the task; this agent re-checks before acting)
+    orchestrator holds the task; this agent re-checks, and acts only on the
+    approved parameters)
 
 An action that is refused by policy or does not apply to the incident is
 reported as `skipped`, not as a failure: the task still completes and the
@@ -31,11 +32,7 @@ Every successful action is written to `expected_state` by BaseAgent so the
 Verification service can re-check it at T+0 / T+5 / T+15 minutes.
 """
 
-import os
-import re
 import shlex
-import time
-from typing import Optional
 
 import requests
 import urllib3
@@ -45,52 +42,10 @@ from agents.base_agent import BaseAgent
 from shared import settings
 from shared.constants import AGENT_RESPONSE
 from shared.lab import block_policy, find_vm, load_inventory, ssh_exec
+from shared.response_plan import task_parameters
 
 load_dotenv()
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-
-# Technique -> default playbook for generic actions ("endpoint_response")
-TECHNIQUE_PLAYBOOKS = {
-    "T1110": ["block_ip", "disable_account"],          # brute force
-    "T1021": ["block_ip", "disable_account"],          # lateral movement
-    "T1046": ["block_ip"],                             # network scanning
-    "T1059": ["kill_process", "block_ip"],             # execution
-    "T1059.001": ["kill_process", "block_ip"],         # PowerShell
-    "T1003": ["isolate_host", "disable_account"],      # credential dumping
-    "T1068": ["kill_process", "disable_account"],      # privilege escalation
-    "T1041": ["block_ip", "isolate_host"],             # exfiltration
-    "T1053": ["kill_process"],                         # scheduled task
-    "T1547": ["kill_process"],                         # autostart persistence
-    "T1565": ["isolate_host"],                         # data manipulation
-}
-DEFAULT_PLAYBOOK = ["block_ip"]
-
-
-def map_action(action: str, technique: Optional[str]) -> list:
-    """Map a free-text TaskPlan action to concrete primitive actions."""
-    # word-prefix matching on a normalised string ("block" must not match "lock")
-    text = " " + re.sub(r"[^a-z0-9]+", " ", (action or "").lower()) + " "
-
-    def has(*prefixes):
-        return any(f" {p}" in text for p in prefixes)
-
-    primitives = []
-    if has("block", "deny", "firewall", "ban"):
-        primitives.append("block_ip")
-    if has("isolat", "quarantin"):
-        primitives.append("isolate_host")
-    if has("disabl", "account", "lock", "credential", "suspend"):
-        primitives.append("disable_account")
-    if has("kill", "terminat", "process", "persistence"):
-        primitives.append("kill_process")
-    if primitives:
-        return list(dict.fromkeys(primitives))
-
-    technique = (technique or "").upper()
-    return list(TECHNIQUE_PLAYBOOKS.get(technique)
-                or TECHNIQUE_PLAYBOOKS.get(technique.split(".")[0])
-                or DEFAULT_PLAYBOOK)
 
 
 def _skipped(action: str, reason: str, **extra) -> dict:
@@ -118,84 +73,22 @@ class ResponseAgent(BaseAgent):
         self.ad_base_dn = settings.env("AD_BASE_DN", default="dc=lab,dc=local")
         self.ad_use_ssl = settings.env_bool("AD_USE_SSL", default=False)
 
-        # How long to re-confirm an approval the orchestrator already gated
-        self.approval_wait_seconds = settings.env_int("RESPONSE_APPROVAL_WAIT_SECONDS", default=60)
-
         print(f"[{AGENT_RESPONSE}] VM inventory: {[vm['name'] for vm in self.inventory] or 'EMPTY'}")
         print(f"[{AGENT_RESPONSE}] Wazuh API: {self.wazuh_url or 'NOT configured'}")
         print(f"[{AGENT_RESPONSE}] AD server: {self.ad_server or 'NOT configured'}")
 
     # ============================================================
-    # APPROVAL (second line of defence - the orchestrator gates first)
-    # ============================================================
-
-    def check_approval(self, task: dict) -> tuple:
-        if not task.get("approval_required"):
-            return True, "not_required"
-        if task.get("approval_status") == "approved":
-            return True, "approved"
-
-        incident_id = task.get("incident_id")
-        deadline = time.time() + self.approval_wait_seconds
-        status = "pending"
-        while time.time() < deadline:
-            try:
-                r = requests.get(f"{self.orchestrator_url}/incidents/{incident_id}/approval_status",
-                                 timeout=10)
-                if r.status_code == 200:
-                    status = r.json().get("status", "pending")
-                    if status in ("approved", "not_required"):
-                        return True, status
-                    if status in ("rejected", "timeout"):
-                        return False, status
-            except Exception as e:
-                print(f"[{AGENT_RESPONSE}] approval check error: {e}")
-            time.sleep(5)
-        return False, status
-
-    # ============================================================
     # INCIDENT HELPERS
     # ============================================================
 
-    def resolve_victim(self, incident: dict) -> dict:
-        """The host the attack landed on. Host-based Wazuh alerts carry
-        the reporting agent in raw_log.agent; network alerts carry the
-        victim as destination_ip."""
-        raw_agent = (incident.get("raw_log") or {}).get("agent") or {}
-        vm = (find_vm(self.inventory, name=incident.get("hostname"))
-              or find_vm(self.inventory, name=raw_agent.get("name"))
-              or find_vm(self.inventory, agent_id=raw_agent.get("id"))
-              or find_vm(self.inventory, host=raw_agent.get("ip"))
-              or find_vm(self.inventory, host=incident.get("destination_ip")))
+    def _target_vm(self, target) -> dict:
+        """The inventory entry for a target, or {} if its address changed."""
+        if not target:
+            return {}
+        vm = find_vm(self.inventory, name=target.get("name"))
         if vm:
-            return dict(vm)
-
-        host = raw_agent.get("ip") or incident.get("destination_ip")
-        if host and host != "any":
-            return {"name": incident.get("hostname") or raw_agent.get("name") or host,
-                    "host": host,
-                    "agent_id": raw_agent.get("id"),
-                    "os": "windows" if "win" in str(incident.get("event_source", "")).lower() else "linux",
-                    "firewall": True,
-                    "in_inventory": False}
-        return {}
-
-    @staticmethod
-    def extract_process(incident: dict) -> dict:
-        raw = incident.get("raw_log") or {}
-        if isinstance(raw.get("malicious_process"), dict):
-            return raw["malicious_process"]
-        data = raw.get("data") or {}
-        win = ((data.get("win") or {}).get("eventdata")) or {}
-        if win.get("processId") or win.get("image"):
-            return {"pid": win.get("processId"),
-                    "process_name": os.path.basename(str(win.get("image") or "").replace("\\", "/"))}
-        audit = data.get("audit") or {}
-        if audit.get("pid") or audit.get("exe"):
-            return {"pid": audit.get("pid"), "process_name": os.path.basename(str(audit.get("exe") or ""))}
-        if data.get("process") or data.get("pid"):
-            return {"pid": data.get("pid"), "process_name": data.get("process")}
-        return {}
+            return dict(vm) if vm["host"] == target["host"] else {}
+        return {**target, "firewall": True, "in_inventory": False}
 
     # ============================================================
     # ACTION: BLOCK IP (UFW on the victim)
@@ -403,7 +296,7 @@ class ResponseAgent(BaseAgent):
         incident = incident_context or task.get("incident_context") or {}
         incident_id = task.get("incident_id") or incident.get("incident_id")
 
-        approved, approval = self.check_approval(task)
+        approved, approval, params = self.confirm_approval(task)
         if not approved:
             return {
                 "task_id": task_id,
@@ -413,11 +306,14 @@ class ResponseAgent(BaseAgent):
                 "error_message": f"approval_{approval}",
             }
 
-        primitives = map_action(task.get("action", ""), incident.get("mitre_technique"))
-        victim = self.resolve_victim(incident)
-        source_ip = incident.get("source_ip")
-        username = incident.get("username")
-        ti_confidence = incident.get("ti_confidence")
+        # An approved task acts on the values the analyst saw, nothing newer.
+        if params is None:
+            params = task_parameters({**task, "agent": AGENT_RESPONSE}, incident, self.inventory)
+        primitives = params["primitives"]
+        victim = self._target_vm(params.get("target"))
+        source_ip = params.get("source_ip")
+        username = params.get("username")
+        ti_confidence = params.get("ti_confidence")
 
         print(f"\n[{AGENT_RESPONSE}] incident={incident_id} action='{task.get('action')}' "
               f"-> {primitives} victim={victim.get('name') if victim else None} "
@@ -432,7 +328,7 @@ class ResponseAgent(BaseAgent):
             elif primitive == "disable_account":
                 result = self.disable_account(username, ti_confidence, victim)
             elif primitive == "kill_process":
-                result = self.kill_process(victim, self.extract_process(incident))
+                result = self.kill_process(victim, params.get("process") or {})
             else:
                 result = _skipped(primitive, "unsupported action")
             print(f"[{AGENT_RESPONSE}]   {primitive}: "

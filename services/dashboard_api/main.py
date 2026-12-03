@@ -11,8 +11,8 @@ Panels (proposal §7.5.3):
   incident detail ........... GET  /api/incidents/{id}
   agent health grid ......... GET  /api/health/agents
   LLM reasoning ............. GET  /api/reasoning
-  approve / reject .......... GET  /api/approvals/pending
-                              POST /api/incidents/{id}/approve | reject
+  approve / reject .......... GET  /api/approvals
+                              POST /api/approvals/{id}/approve | reject
   false positive ............ POST /api/incidents/{id}/false_positive
   healing log ............... GET  /api/healing/events
   MTTD / MTTR / FPR ......... GET  /api/metrics/summary, /api/metrics/mttd_mttr
@@ -20,33 +20,52 @@ Panels (proposal §7.5.3):
 """
 
 import json
+import os
 import sys
+import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Optional
+from urllib.parse import quote
 
 import psycopg2
 import psycopg2.extras
 import redis
 import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 sys.path.insert(0, "/app")
 
 from shared import settings
-from shared.constants import ALL_AGENTS, REDIS_AGENT_HEARTBEAT
+from shared.notifications import emit
+from shared.constants import ALL_AGENTS, APPROVAL_GATED_AGENTS, REDIS_AGENT_HEARTBEAT
+
+import auth
+import gui
+import live
 
 ORCHESTRATOR_URL = settings.ORCHESTRATOR_URL
-CORS_ORIGINS = [o.strip() for o in settings.env("DASHBOARD_CORS_ORIGINS", default="*").split(",") if o.strip()]
+CORS_ORIGINS = [o.strip() for o in settings.env("DASHBOARD_CORS_ORIGINS", default="").split(",") if o.strip()]
 
-app = FastAPI(title="PROTEGO Dashboard API", version="1.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    live.start()
+    yield
+
+
+app = FastAPI(title="PROTEGO Dashboard API", version="2.0", lifespan=lifespan)
+app.middleware("http")(auth.guard)
+# The GUI is served from this same origin. Other origins must be listed explicitly.
+if CORS_ORIGINS:
+    app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS,
+                       allow_methods=["*"], allow_headers=["*"])
 
 redis_client = redis.Redis(
     host=settings.REDIS_HOST, port=settings.REDIS_PORT, decode_responses=True,
@@ -54,9 +73,14 @@ redis_client = redis.Redis(
 )
 
 
-class AnalystDecision(BaseModel):
+class Note(BaseModel):
     analyst: str = "analyst"
-    comment: str = ""
+    note: str
+
+
+class Login(BaseModel):
+    username: str
+    password: str
 
 
 class FalsePositive(BaseModel):
@@ -90,13 +114,23 @@ def redis_json(key: str):
         return raw
 
 
-def orchestrator(method: str, path: str, **kwargs):
+def orchestrator(method: str, path: str, request: Optional[Request] = None, **kwargs):
+    """With `request`, the analyst's own session goes along and the orchestrator
+    checks it itself."""
+    if request is not None:
+        kwargs["headers"] = {"Authorization": f"Bearer {request.cookies.get(auth.COOKIE) or ''}"}
     try:
-        r = requests.request(method, f"{ORCHESTRATOR_URL}{path}", timeout=15, **kwargs)
+        r = requests.request(method, f"{ORCHESTRATOR_URL}{path}", timeout=30, **kwargs)
     except requests.exceptions.RequestException as e:
-        raise HTTPException(status_code=503, detail=f"orchestrator unreachable: {e}")
+        raise HTTPException(status_code=503, detail=f"orchestrator unreachable ({type(e).__name__})")
     if r.status_code >= 400:
-        raise HTTPException(status_code=r.status_code, detail=r.text)
+        try:
+            detail = r.json().get("detail")
+        except ValueError:
+            detail = r.text[:300]
+        if isinstance(detail, list):
+            detail = "; ".join(str(d.get("msg", d)) for d in detail)
+        raise HTTPException(status_code=r.status_code, detail=detail)
     return r.json()
 
 
@@ -150,12 +184,22 @@ def platform_status():
 # ============================================================
 
 @app.get("/api/incidents")
-def list_incidents(status: Optional[str] = None, min_severity: int = 0,
-                   limit: int = 50, offset: int = 0):
-    where, params = ["COALESCE(i.severity, 0) >= %s"], [min_severity]
-    if status:
+def list_incidents(status: Optional[str] = None, min_severity: int = 0, max_severity: int = 10,
+                   hours: int = 0, q: str = "", limit: int = 50, offset: int = 0):
+    where, params = ["COALESCE(i.severity, 0) BETWEEN %s AND %s"], [min_severity, max_severity]
+    if status == "active":
+        where.append("i.status NOT IN ('closed', 'learned')")
+    elif status:
         where.append("i.status = %s")
         params.append(status)
+    if hours > 0:
+        where.append("i.created_at >= %s")
+        params.append(gui.since(hours))
+    if q.strip():
+        cols = ("incident_id", "source_ip", "destination_ip", "hostname", "username",
+                "mitre_technique", "mitre_tactic", "rule_id", "rule_description")
+        where.append("(" + " OR ".join(f"POSITION(LOWER(%s) IN LOWER(COALESCE(i.{c}, ''))) > 0" for c in cols) + ")")
+        params.extend([q.strip()] * len(cols))
     rows = query(f"""
         SELECT i.incident_id, i.source_ip, i.destination_ip, i.hostname, i.username,
                i.mitre_technique, i.mitre_tactic, i.severity, i.asset_criticality,
@@ -167,7 +211,7 @@ def list_incidents(status: Optional[str] = None, min_severity: int = 0,
         WHERE {' AND '.join(where)}
         ORDER BY i.created_at DESC
         LIMIT %s OFFSET %s
-    """, (*params, min(limit, 500), offset))
+    """, (*params, max(1, min(limit, 500)), max(0, offset)))
     total = query(f"SELECT COUNT(*) AS n FROM incidents i WHERE {' AND '.join(where)}",
                   tuple(params), one=True)["n"]
     return {"total": total, "incidents": rows}
@@ -194,7 +238,15 @@ def incident_detail(incident_id: str):
         "task_plan": plan,
         "task_status": task_status,
         "results": results,
-        "approval": redis_json(f"approval:{incident_id}"),
+        "approval": query("""
+            SELECT approval_id, status, proposed_action, action_hash, action_parameters, reason_for_approval,
+                   ai_analysis_summary, severity, analyst_id, decision_reason, created_at, expires_at, decided_at,
+                   released_at, resumed_at FROM approval_requests
+            WHERE incident_id = %s ORDER BY created_at DESC LIMIT 1""", (incident_id,), one=True),
+        "case": query("SELECT case_id, case_number, case_url FROM thehive_cases WHERE incident_id = %s",
+                      (incident_id,), one=True),
+        "notifications": query("""SELECT event_type, slack_status, thehive_status, last_error, created_at
+                                  FROM notification_events WHERE incident_id = %s ORDER BY id""", (incident_id,)),
         "agent_actions": query("SELECT * FROM agent_actions WHERE incident_id = %s ORDER BY executed_at",
                                (incident_id,)),
         "decision_log": query("SELECT * FROM decision_logs WHERE incident_id = %s ORDER BY created_at",
@@ -205,6 +257,10 @@ def incident_detail(incident_id: str):
         "postmortem": (query("SELECT report, created_at FROM postmortems WHERE incident_id = %s",
                              (incident_id,), one=True) or {"report": redis_client.get(f"postmortem:{incident_id}")}),
         "recommendations": redis_json(f"recommendations:{incident_id}"),
+        "notes": query("SELECT * FROM analyst_notes WHERE incident_id = %s ORDER BY created_at",
+                       (incident_id,)),
+        "tasks": [t for t in gui.task_outcomes(query, redis_client, gui.EPOCH)
+                  if t["incident_id"] == incident_id],
     }
 
 
@@ -223,26 +279,55 @@ def llm_reasoning(limit: int = 25):
 # analyst actions (proxied to the orchestrator)
 # ============================================================
 
-@app.get("/api/approvals/pending")
-def pending_approvals():
-    return orchestrator("GET", "/approvals/pending")
+@app.get("/api/approvals")
+def pending_approvals(request: Request):
+    return orchestrator("GET", "/api/v1/approvals", request)
 
 
-@app.post("/api/incidents/{incident_id}/approve")
-def approve(incident_id: str, decision: Optional[AnalystDecision] = None):
-    return orchestrator("POST", f"/incidents/{incident_id}/approve",
-                        json=(decision or AnalystDecision()).model_dump())
+@app.get("/api/approvals/{approval_id}")
+def one_approval(approval_id: uuid.UUID, request: Request):
+    return orchestrator("GET", f"/api/v1/approvals/{approval_id}", request)
 
 
-@app.post("/api/incidents/{incident_id}/reject")
-def reject(incident_id: str, decision: Optional[AnalystDecision] = None):
-    return orchestrator("POST", f"/incidents/{incident_id}/reject",
-                        json=(decision or AnalystDecision()).model_dump())
+@app.post("/api/approvals/{approval_id}/approve")
+def approve(approval_id: uuid.UUID, request: Request, body: dict):
+    return orchestrator("POST", f"/api/v1/approvals/{approval_id}/approve", request, json=body)
+
+
+@app.post("/api/approvals/{approval_id}/reject")
+def reject(approval_id: uuid.UUID, request: Request, body: dict):
+    return orchestrator("POST", f"/api/v1/approvals/{approval_id}/reject", request, json=body)
+
+
+@app.get("/api/incidents/{incident_id}/timeline")
+def incident_timeline(incident_id: str, request: Request):
+    return orchestrator("GET", f"/api/v1/incidents/{quote(incident_id, safe='')}/timeline", request)
+
+
+def _analyst(request: Request, claimed: str) -> str:
+    """With login on, the session decides who acted, not the request body."""
+    return auth.current_user(request) if auth.ENABLED else ((claimed or "").strip()[:80] or "analyst")
+
+
+def _audit(incident_id: str, analyst: str, kind: str, note: str = ""):
+    query("INSERT INTO analyst_notes (incident_id, analyst, kind, note) VALUES (%s, %s, %s, %s)",
+          (incident_id, analyst, kind, (note or "")[:4000]))
+
+
+@app.post("/api/incidents/{incident_id}/notes")
+def add_note(incident_id: str, body: Note, request: Request):
+    if not query("SELECT 1 AS x FROM incidents WHERE incident_id = %s", (incident_id,), one=True):
+        raise HTTPException(status_code=404, detail="incident not found")
+    if not body.note.strip():
+        raise HTTPException(status_code=422, detail="The note is empty.")
+    _audit(incident_id, _analyst(request, body.analyst), "note", body.note.strip())
+    return {"ok": True}
 
 
 @app.post("/api/incidents/{incident_id}/false_positive")
-def mark_false_positive(incident_id: str, body: Optional[FalsePositive] = None):
+def mark_false_positive(incident_id: str, request: Request, body: Optional[FalsePositive] = None):
     body = body or FalsePositive()
+    analyst = _analyst(request, body.analyst)
     incident = query("SELECT * FROM incidents WHERE incident_id = %s", (incident_id,), one=True)
     if not incident:
         raise HTTPException(status_code=404, detail="incident not found")
@@ -254,8 +339,11 @@ def mark_false_positive(incident_id: str, body: Optional[FalsePositive] = None):
                f"({incident.get('mitre_technique') or 'no technique'})")
     memory = orchestrator("POST", "/memory/mark_false_positive", json={
         "incident_id": incident_id, "behavioral_pattern": pattern,
-        "reason": body.reason or f"marked by {body.analyst}",
+        "reason": body.reason or f"marked by {analyst}",
     })
+    _audit(incident_id, analyst, "false_positive", body.reason)
+    emit(f"fp:{incident_id}", "false_positive", "Marked as a false alarm by an analyst",
+         [("Analyst", analyst), ("Reason", body.reason)], incident_id=incident_id, slack=False)
     return {"incident_id": incident_id, "false_positive": True, "memory": memory}
 
 
@@ -356,6 +444,113 @@ def metrics_summary(days: int = 7):
         "false_positive_rate": round(fps / measured, 4) if measured else None,
         "healing": healing,
     }
+
+
+# ============================================================
+# GUI: session, overview, agents, verification, live data
+# ============================================================
+
+@app.get("/api/session")
+def session(request: Request):
+    return {"login_required": auth.ENABLED, "user": auth.current_user(request)}
+
+
+@app.post("/api/login")
+def login(body: Login, response: Response):
+    response.set_cookie(auth.COOKIE, auth.login(body.username.strip(), body.password), httponly=True,
+                        samesite="strict", max_age=auth.SESSION_SECONDS)
+    return {"user": body.username.strip()}
+
+
+@app.post("/api/logout")
+def logout(response: Response):
+    response.delete_cookie(auth.COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/overview")
+def overview(hours: int = 720):
+    return gui.overview(query, redis_client, hours)
+
+
+@app.get("/api/activity")
+def activity(limit: int = 100):
+    return {"events": gui.activity(query, limit)}
+
+
+@app.get("/api/agents/activity")
+def agents_activity(hours: int = 720, limit: int = 80):
+    return gui.agents(query, redis_client, get_agent_health()["agents"], hours, limit)
+
+
+@app.get("/api/verification")
+def verification(limit: int = 200):
+    return {
+        "checks": query("""SELECT e.*, i.rule_description FROM expected_state e
+                           LEFT JOIN incidents i ON i.incident_id = e.incident_id
+                           ORDER BY e.created_at DESC LIMIT %s""", (max(1, min(limit, 1000)),)),
+        "actions": [t for t in gui.task_outcomes(query, redis_client, gui.EPOCH)
+                    if t["agent"] in APPROVAL_GATED_AGENTS][:60],
+    }
+
+
+@app.get("/api/alerts/live")
+def alerts_live(limit: int = 200):
+    return live.snapshot(max(1, min(limit, 500)))
+
+
+@app.get("/api/system")
+def system_health():
+    try:
+        memory = orchestrator("GET", "/memory/stats")
+    except HTTPException as e:
+        memory = {"available": False, "error": str(e.detail)[:200]}
+    try:
+        query("SELECT 1 AS ok")
+        postgres = {"state": "ok", "detail": "answering queries"}
+    except Exception as e:
+        postgres = {"state": "down", "detail": str(e)[:200]}
+    return {**platform_status(), "memory": memory, "postgres": postgres,
+            "pipeline_stages": live.stage_counts(), "dependencies": live.dependencies()}
+
+
+@app.get("/api/analyst/queue")
+def analyst_queue(request: Request):
+    pending, problem = [], None
+    try:
+        pending = orchestrator("GET", "/api/v1/approvals", request)["approvals"]
+        for p in pending:
+            p.update({k: v for k, v in orchestrator("GET", f"/api/v1/approvals/{p['approval_id']}", request).items()
+                      if k in ("findings", "timeline")})
+    except HTTPException as e:
+        problem = str(e.detail)
+    review = query("""
+        SELECT i.incident_id, i.rule_description, i.severity, i.status, i.source_ip, i.hostname,
+               i.mitre_technique, i.approval_status, i.created_at
+        FROM incidents i
+        WHERE NOT COALESCE(i.false_positive, FALSE)
+          AND COALESCE(i.approval_status, '') <> 'pending'
+          AND NOT EXISTS (SELECT 1 FROM analyst_notes n WHERE n.incident_id = i.incident_id)
+          AND (i.severity >= 6 OR i.approval_status = 'timeout')
+        ORDER BY i.severity DESC, i.created_at DESC LIMIT 50
+    """)
+    history = query("""
+        SELECT n.*, i.rule_description, i.severity FROM analyst_notes n
+        LEFT JOIN incidents i ON i.incident_id = n.incident_id ORDER BY n.created_at DESC LIMIT 50
+    """)
+    return {"pending": pending, "problem": problem, "review": review, "history": history, **rule_tuning(limit=20)}
+
+
+# ============================================================
+# GUI files
+# ============================================================
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def index():
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
 
 if __name__ == "__main__":

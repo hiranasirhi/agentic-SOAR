@@ -61,7 +61,7 @@ agents / orchestrator + VMs). It now runs on **one host** from a single
    ```
 4. **Check**
    - Orchestrator: http://localhost:8000/docs
-   - Dashboard API: http://localhost:8001/docs
+   - **Dashboard: http://localhost:8001** (API docs at `/docs`)
    - Status of everything: `GET http://localhost:8001/api/status`
 5. **Smoke test without the VMs**
    - With `pip install kafka-python`, run `python tools\mock_producer.py`. It publishes alerts to `raw-alerts` through `localhost:9092`.
@@ -89,9 +89,12 @@ agents / orchestrator + VMs). It now runs on **one host** from a single
    - A failed task immediately cancels the tasks that depend on it (cascade).
    - Triage and investigation findings (`confirmed_severity`, `ti_confidence`, lateral movement) are merged into the incident, so later agents receive them.
 5. **Human in the loop.**
-   - For severity 9-10, response and containment are held. Slack is notified.
-   - The analyst approves or rejects in the dashboard (`/api/incidents/{id}/approve|reject`).
-   - A rejection, or no decision within `APPROVAL_TIMEOUT_SECONDS`, abandons those actions. Notification still reports the incident.
+   - Triage decides: close, monitor, auto-respond, or require human approval. Severity 9-10 always needs approval.
+   - Response and containment never start before triage and investigation have reported.
+   - When approval is needed, the orchestrator stores one row in `approval_requests` with the exact action, its parameters and a checksum. LangGraph stops at an interrupt before the response (thread = incident ID, saved in Redis).
+   - The analyst decides in the dashboard. The orchestrator checks the analyst's signed session itself; the decision covers only the stored action.
+   - Approve: LangGraph resumes from its checkpoint and the stored action is released. Reject, or no decision within `APPROVAL_TIMEOUT_SECONDS`: the actions are dropped and the incident is still reported.
+   - Waiting requests survive a restart: they live in PostgreSQL and are re-attached on startup.
 6. **Action.**
    - `response` acts on the victim: UFW block, Wazuh isolation, account disable (AD, or local Linux lock), process kill.
    - `containment` blocks the attacker on every VM marked `"firewall": true`.
@@ -110,7 +113,7 @@ agents / orchestrator + VMs). It now runs on **one host** from a single
 |---|---|
 | Never block private IPs | `shared/lab.py: block_policy()`. Private ranges are refused unless `ALLOW_PRIVATE_IP_BLOCKING=true`, which is needed in the lab because the attacker VM is private. `PROTECTED_IPS` and every VM in `VM_INVENTORY` are **never** blockable. |
 | Never disable an account with null TI | Response skips and flags `escalate` when `ti_confidence` is null or < 0.5. |
-| Severity 9-10 needs approval | Orchestrator approval gate; agents re-check `/incidents/{id}/approval_status`. |
+| Human approval | PostgreSQL approval record, checked by the dispatcher and again by the agent, which runs only the approved parameters. |
 
 An action refused by policy, or one that doesn't apply (for example UFW on a Windows host), is reported as **skipped**, not failed.
 
@@ -124,7 +127,17 @@ An action refused by policy, or one that doesn't apply (for example UFW on a Win
 - **Stale tasks.** The orchestrator itself returns `running` tasks that exceed their lease to `pending`.
 - **Pipeline monitor.** It reports consumer lag and a heartbeat marker's round trip (raw-alerts → … → `pipeline-heartbeat-ack`) to Redis `pipeline:status`.
 
-## Dashboard API (port 8001)
+## Dashboard (port 8001)
+
+Open http://localhost:8001. Pages: Dashboard, Incident Analysis, Agent Activity,
+Response Verification, System Health, Analyst Console. Everything shown is read live
+from PostgreSQL, Redis and Kafka, and refreshes every 5 seconds.
+
+- **Login:** set `DASHBOARD_ADMIN_PASSWORD` and/or `DASHBOARD_ANALYST_PASSWORD` in `.env`. With both empty there is no login, and nobody can approve or reject.
+- **Other machines:** it only answers on this machine until you set `DASHBOARD_BIND=0.0.0.0`. Set the passwords first.
+- **Scripts:** POST requests to `/api/...` need the header `X-Protego: 1`.
+
+## Dashboard API
 
 | Panel | Endpoint |
 |---|---|
@@ -132,12 +145,23 @@ An action refused by policy, or one that doesn't apply (for example UFW on a Win
 | Incident detail (plan, results, actions, decision log, verification, post-mortem) | `GET /api/incidents/{id}` |
 | Agent health grid | `GET /api/health/agents` |
 | LLM reasoning log | `GET /api/reasoning` |
-| Approvals | `GET /api/approvals/pending`, `POST /api/incidents/{id}/approve`, `POST /api/incidents/{id}/reject` |
+| Approvals | `GET /api/approvals`, `GET /api/approvals/{id}`, `POST /api/approvals/{id}/approve`, `POST /api/approvals/{id}/reject` |
+| Timeline | `GET /api/incidents/{id}/timeline` |
 | Mark false positive | `POST /api/incidents/{id}/false_positive` |
 | Healing log / drift | `GET /api/healing/events`, `GET /api/verification/drift` |
 | Metrics | `GET /api/metrics/summary`, `GET /api/metrics/mttd_mttr` |
 | Platform status | `GET /api/status` |
 | DLQ / rule tuning | `GET /api/failed_events`, `GET /api/rule_tuning` |
+
+## TheHive and Slack
+
+Set `THEHIVE_URL`, `THEHIVE_API_KEY` and `SLACK_WEBHOOK_URL` in `.env` (never in code).
+
+- Every service writes events to the `notification_events` table. The notification agent delivers them and retries after an outage, so an outage never blocks an incident. The same event is never stored twice.
+- **TheHive:** one case per confirmed incident (`thehive_cases`), updated at every step. The version is detected first (5 or 4) and the matching case format is used.
+- **Slack:** new incident, approval needed, decision, response result, self-healing and escalation. Slack only informs; decisions are made in the dashboard.
+
+Orchestrator endpoints (all need `Authorization: Bearer <dashboard session>`): `GET /api/v1/approvals`, `GET /api/v1/approvals/{id}`, `POST /api/v1/approvals/{id}/approve`, `POST /api/v1/approvals/{id}/reject`, `GET /api/v1/incidents/{id}/timeline`.
 
 ## Evaluation (proposal §10)
 
