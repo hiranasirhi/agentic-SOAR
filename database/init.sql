@@ -213,3 +213,91 @@ CREATE TABLE IF NOT EXISTS baseline_dispatch_log (
     action TEXT NOT NULL,
     dispatched_at TIMESTAMP DEFAULT NOW()
 );
+
+-- ------------------------------------------------------------
+-- Analyst console: notes plus an audit trail of analyst decisions
+-- kind: note | approved | rejected | false_positive
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS analyst_notes (
+    id SERIAL PRIMARY KEY,
+    incident_id VARCHAR(255) NOT NULL,
+    analyst VARCHAR(100) NOT NULL,
+    kind VARCHAR(30) NOT NULL DEFAULT 'note',
+    note TEXT,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_analyst_notes_incident ON analyst_notes (incident_id);
+
+-- ------------------------------------------------------------
+-- Human-in-the-loop approvals (written by the Orchestrator only).
+-- action_parameters holds exactly what the analyst saw; action_hash is its
+-- SHA-256. Agents refuse to act when the two no longer match.
+-- released_at: the LangGraph workflow resumed and the action may be dispatched.
+-- resumed_at : the decision (either way) has been carried through the graph.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS approval_requests (
+    approval_id UUID PRIMARY KEY,
+    incident_id VARCHAR(255) NOT NULL REFERENCES incidents(incident_id),
+    thehive_case_id TEXT,
+    workflow_thread_id TEXT NOT NULL,
+    proposed_action TEXT NOT NULL,
+    action_parameters JSONB NOT NULL,
+    action_hash CHAR(64) NOT NULL,
+    reason_for_approval TEXT NOT NULL,
+    ai_analysis_summary TEXT,
+    severity INTEGER,
+    workflow_state JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status VARCHAR(10) NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'EXPIRED')),
+    analyst_id VARCHAR(100),
+    decision_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    decided_at TIMESTAMPTZ,
+    released_at TIMESTAMPTZ,
+    resumed_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_approval_pending_incident
+    ON approval_requests (incident_id) WHERE status = 'PENDING';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_approval_action
+    ON approval_requests (incident_id, action_hash);
+CREATE INDEX IF NOT EXISTS idx_approval_status ON approval_requests (status);
+
+-- ------------------------------------------------------------
+-- TheHive: one case per incident
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS thehive_cases (
+    incident_id VARCHAR(255) PRIMARY KEY,
+    case_id TEXT,
+    case_number TEXT,
+    case_url TEXT,
+    title TEXT NOT NULL,
+    api_version TEXT,
+    observables_done BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ
+);
+
+-- ------------------------------------------------------------
+-- Notification outbox. Any service adds a row; the Notification Agent delivers
+-- it to TheHive and Slack. event_key makes a retried event a no-op.
+-- *_status: pending | sending | sent | skipped | unconfirmed | failed
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS notification_events (
+    id BIGSERIAL PRIMARY KEY,
+    event_key TEXT UNIQUE NOT NULL,
+    event_type VARCHAR(40) NOT NULL,
+    incident_id VARCHAR(255),
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    slack_status VARCHAR(12) NOT NULL DEFAULT 'pending',
+    slack_attempts INTEGER NOT NULL DEFAULT 0,
+    slack_next_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    thehive_status VARCHAR(12) NOT NULL DEFAULT 'pending',
+    thehive_attempts INTEGER NOT NULL DEFAULT 0,
+    thehive_next_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_notification_open ON notification_events (id)
+    WHERE slack_status IN ('pending', 'sending') OR thehive_status IN ('pending', 'sending');
+CREATE INDEX IF NOT EXISTS idx_notification_incident ON notification_events (incident_id);

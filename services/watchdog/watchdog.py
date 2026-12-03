@@ -37,6 +37,8 @@ sys.stdout.reconfigure(line_buffering=True)
 sys.path.insert(0, "/app")
 
 from shared import settings
+from shared.notifications import emit, emit_direct
+from shared.redact import redact
 from shared.constants import ALL_AGENTS, AGENT_HEARTBEAT_TTL, REDIS_AGENT_HEARTBEAT
 
 POLL_INTERVAL_SECONDS = settings.env_int("WATCHDOG_POLL_INTERVAL_SECONDS", default=10)
@@ -55,7 +57,6 @@ AGENT_CONTAINER_MAP = settings.env_json("AGENT_CONTAINER_MAP", default=None) or 
 }
 ORCHESTRATOR_CONTAINER = settings.env("ORCHESTRATOR_CONTAINER", default=f"{CONTAINER_PREFIX}orchestrator")
 ORCHESTRATOR_URL = settings.ORCHESTRATOR_URL
-SLACK_WEBHOOK_URL = settings.env("SLACK_WEBHOOK_URL", default="")
 
 redis_client = redis.Redis(
     host=settings.REDIS_HOST, port=settings.REDIS_PORT, decode_responses=True,
@@ -99,14 +100,15 @@ def log_healing_event(agent_name, event_type, docker_exit_code=None,
         print(f"[WATCHDOG] Postgres log failed: {e}")
 
 
-def send_slack_alert(text: str):
-    if not SLACK_WEBHOOK_URL:
-        print(f"[WATCHDOG] (Slack disabled) {text}")
-        return
+def notify(event_key, event_type, title, fields=(), text="", incident_id=None):
+    """Through the outbox; posted right here when the Notification Agent (which
+    normally delivers it) is the part that is down. Container logs stay in
+    healing_events: they can hold secrets, so they are never sent out."""
+    send = emit if _agent_alive("notification") else emit_direct
     try:
-        requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=5)
+        send(event_key, event_type, title, fields, text, incident_id=incident_id)
     except Exception as e:
-        print(f"[WATCHDOG] Slack alert failed: {e}")
+        print(f"[WATCHDOG] notification failed: {redact(e)}")
 
 
 def _paused(name: str) -> bool:
@@ -171,15 +173,20 @@ def heal(name: str, container_name: str, alive_check):
         return
 
     exit_code, status, logs = container_info(container_name)
-    log_summary = (logs or "")[-1500:]
+    log_summary = redact((logs or "")[-1500:])
     print(f"[WATCHDOG] {name} DOWN (container={container_name} status={status} exit={exit_code}) "
           f"- restarting")
     _last_restart[name] = now
+    episode = f"{name}:{int(_first_miss_time.get(name, now))}"
+    attempt = f"{name}:{int(now)}"
+    notify(f"down:{episode}", "agent_down", f"{name} is down",
+           [("Container", container_name), ("State", status), ("Exit code", exit_code)],
+           "The watchdog is restarting it.")
 
     if not restart_container(container_name):
         log_healing_event(name, "restart_failed", exit_code, log_summary)
-        send_slack_alert(f":rotating_light: *{name}* is down and the restart FAILED "
-                         f"(container `{container_name}`, status `{status}`). Manual intervention needed.")
+        notify(f"restartfail:{attempt}", "human_escalation", f"{name} is down and could not be restarted",
+               [("Container", container_name), ("State", status)], "A person must fix it.")
         return
 
     recovered = False
@@ -191,12 +198,10 @@ def heal(name: str, container_name: str, alive_check):
 
     recovery_time = round(time.time() - _first_miss_time.get(name, now), 2) if recovered else None
     log_healing_event(name, "restart", exit_code, log_summary, recovery_time)
-    send_slack_alert(
-        f":rotating_light: *Agent down* - `{name}` (`{container_name}`)\n"
-        f"Exit code: `{exit_code}`\nLast logs:\n```{log_summary[-500:] or 'n/a'}```\n"
-        f"Recovery: {'confirmed in ' + str(recovery_time) + 's' if recovered else f'NOT confirmed after {RECOVERY_WAIT_SECONDS}s'}"
-    )
-
+    notify(f"restart:{attempt}", "agent_restarted" if recovered else "agent_down",
+           f"{name} was restarted" if recovered else f"{name} was restarted but is not answering",
+           [("Container", container_name),
+            ("Recovered in", f"{recovery_time}s" if recovered else f"not within {RECOVERY_WAIT_SECONDS}s")])
     if recovered:
         print(f"[WATCHDOG] {name} recovered in {recovery_time}s")
         _first_miss_time.pop(name, None)
@@ -204,8 +209,8 @@ def heal(name: str, container_name: str, alive_check):
     else:
         _consecutive_failures[name] = _consecutive_failures.get(name, 0) + 1
         if _consecutive_failures[name] >= REPEATED_FAILURE_THRESHOLD:
-            send_slack_alert(f":x: *ESCALATION* - `{name}` failed to recover "
-                             f"{_consecutive_failures[name]} times in a row. Human intervention required.")
+            notify(f"escalate:{attempt}", "human_escalation", f"{name} keeps failing",
+                   [("Failed recoveries", _consecutive_failures[name])], "A person must fix it.")
 
 
 # ============================================
@@ -261,6 +266,9 @@ def check_orphan_tasks():
             log_healing_event(agent_name, "orphan_requeued",
                               log_summary=f"task {task_id} (incident {claim.get('incident_id')}) "
                                           f"requeued after {int(age)}s")
+            notify(f"requeue:{task_id}:{claim['claimed_at']}", "task_requeued", "A task was put back in the queue",
+                   [("Agent", agent_name), ("Task", claim.get("action")), ("Incident", claim.get("incident_id")),
+                    ("Why", f"the agent died {int(age)}s ago")], incident_id=claim.get("incident_id"))
 
 
 # ============================================
@@ -309,8 +317,8 @@ def resume_inflight_incidents(force: bool = False):
         threading.Thread(target=_resume_one, args=(incident_id,), daemon=True).start()
         resumed += 1
     if resumed:
-        send_slack_alert(f":arrows_counterclockwise: Resuming {resumed} interrupted incident(s) "
-                         f"from their LangGraph checkpoints.")
+        notify(f"resume:{int(time.time())}", "workflow_resumed",
+               f"Resuming {resumed} interrupted incident(s) from their checkpoints")
 
 
 def _resume_one(incident_id: str):

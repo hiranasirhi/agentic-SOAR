@@ -16,10 +16,8 @@ re-confirms before acting.
 """
 
 import shlex
-import time
 from concurrent.futures import ThreadPoolExecutor
 
-import requests
 from dotenv import load_dotenv
 
 from agents.base_agent import BaseAgent
@@ -37,7 +35,6 @@ class ContainmentAgent(BaseAgent):
         self.inventory = load_inventory()
         self.lab_vms = [vm for vm in self.inventory
                         if vm.get("firewall") and vm.get("os", "linux") == "linux"]
-        self.approval_wait_seconds = settings.env_int("CONTAINMENT_APPROVAL_WAIT_SECONDS", default=60)
 
         if self.lab_vms:
             targets = ["%s(%s)" % (vm["name"], vm["host"]) for vm in self.lab_vms]
@@ -45,33 +42,6 @@ class ContainmentAgent(BaseAgent):
         else:
             print(f"[{AGENT_CONTAINMENT}] WARNING: no VM with \"firewall\": true in VM_INVENTORY - "
                   f"containment tasks will be reported as skipped")
-
-    # ============================================================
-    # APPROVAL (second check - orchestrator gates dispatch first)
-    # ============================================================
-
-    def check_approval(self, task: dict) -> tuple:
-        if not task.get("approval_required"):
-            return True, "not_required"
-        if task.get("approval_status") == "approved":
-            return True, "approved"
-        incident_id = task.get("incident_id")
-        deadline = time.time() + self.approval_wait_seconds
-        status = "pending"
-        while time.time() < deadline:
-            try:
-                r = requests.get(f"{self.orchestrator_url}/incidents/{incident_id}/approval_status",
-                                 timeout=10)
-                if r.status_code == 200:
-                    status = r.json().get("status", "pending")
-                    if status in ("approved", "not_required"):
-                        return True, status
-                    if status in ("rejected", "timeout"):
-                        return False, status
-            except Exception as e:
-                print(f"[{AGENT_CONTAINMENT}] approval check error: {e}")
-            time.sleep(5)
-        return False, status
 
     # ============================================================
     # UFW
@@ -102,9 +72,9 @@ class ContainmentAgent(BaseAgent):
             "vm_results": vm_results,
         }
 
-    def verify_containment(self, malicious_ip: str) -> dict:
+    def verify_containment(self, malicious_ip: str, vms: list) -> dict:
         results = []
-        for vm in self.lab_vms:
+        for vm in vms:
             _, status = ssh_exec(vm, "sudo -n ufw status")
             results.append({"vm": vm["name"], "vm_ip": vm["host"], "rule_present": malicious_ip in status})
         return {
@@ -128,30 +98,37 @@ class ContainmentAgent(BaseAgent):
         print(f"\n[{AGENT_CONTAINMENT}] incident={incident_id} attacker={source_ip} "
               f"action='{task.get('action')}'")
 
-        approved, approval = self.check_approval(task)
+        approved, approval, params = self.confirm_approval(task)
         if not approved:
             return {"task_id": task_id, "success": False,
                     "output": {"incident_id": incident_id, "skipped": True, "reason": f"approval {approval}"},
                     "error_message": f"approval_{approval}"}
 
+        # An approved task acts on the values the analyst saw, nothing newer.
+        vms = self.lab_vms
+        if params is not None:
+            source_ip = params.get("source_ip")
+            wanted = {(t["name"], t["host"]) for t in params.get("targets") or []}
+            vms = [vm for vm in self.lab_vms if (vm["name"], vm["host"]) in wanted]
+
         allowed, reason = block_policy(source_ip, self.inventory)
-        if not allowed or not self.lab_vms:
+        if not allowed or not vms:
             reason = reason if not allowed else "no firewall-managed VMs in VM_INVENTORY"
             print(f"[{AGENT_CONTAINMENT}] SKIPPED - {reason}")
             return {"task_id": task_id, "success": True,
                     "output": {"incident_id": incident_id, "source_ip": source_ip,
                                "skipped": True, "reason": reason, "containment_results": []}}
 
-        results = [self.block_ip_all_vms(source_ip)]
-        verify = self.verify_containment(source_ip)
+        results = [self.block_ip_all_vms(source_ip, vms)]
+        verify = self.verify_containment(source_ip, vms)
         results.append(verify)
         if not verify["all_verified"]:
-            drifted = [vm for vm in self.lab_vms
+            drifted = [vm for vm in vms
                        if not any(v["vm"] == vm["name"] and v["rule_present"]
                                   for v in verify["vm_verifications"])]
             print(f"[{AGENT_CONTAINMENT}] drift on {[vm['name'] for vm in drifted]} - re-applying")
             results.append(self.block_ip_all_vms(source_ip, drifted))
-            verify = self.verify_containment(source_ip)
+            verify = self.verify_containment(source_ip, vms)
             results.append(verify)
 
         success = verify["all_verified"]
@@ -164,7 +141,7 @@ class ContainmentAgent(BaseAgent):
                 "approval": approval,
                 "containment_results": results,
                 "vms_contained": sum(1 for v in verify["vm_verifications"] if v["rule_present"]),
-                "vms_total": len(self.lab_vms),
+                "vms_total": len(vms),
             },
             "error_message": None if success else "UFW rule missing on one or more VMs after re-apply",
         }

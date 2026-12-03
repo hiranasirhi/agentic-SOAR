@@ -29,8 +29,6 @@ VM_INVENTORY (JSON list), one entry per lab VM that the platform can act on:
 import ipaddress
 import os
 
-import paramiko
-
 from shared.settings import env, env_bool, env_json
 
 VM_SSH_USER = env("VM_SSH_USER", default="ubuntu")
@@ -80,8 +78,9 @@ def find_vm_for_target(inventory: list, target: str):
         find_vm(inventory, agent_id=target)
 
 
-def ssh_connect(vm_or_host, username=None, timeout=10) -> paramiko.SSHClient:
+def ssh_connect(vm_or_host, username=None, timeout=10):
     """Open an SSH session using the key if it exists, else the password."""
+    import paramiko  # only the images that open SSH sessions install it
     if isinstance(vm_or_host, dict):
         host = vm_or_host["host"]
         username = username or vm_or_host.get("ssh_user") or VM_SSH_USER

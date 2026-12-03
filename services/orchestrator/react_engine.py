@@ -12,6 +12,7 @@ from typing import TypedDict, Optional, Any
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.redis import RedisSaver
+from langgraph.types import Command, interrupt
 
 from shared.constants import (
     AGENT_TRIAGE, AGENT_INVESTIGATION, AGENT_RESPONSE,
@@ -302,6 +303,11 @@ class IncidentState(TypedDict, total=False):
 
     stage: str
     error: str
+
+    # After planning: how the response part of the plan may proceed
+    response_mode: str          # auto | approval | none
+    approval_id: str
+    decision: str               # APPROVED | REJECTED | EXPIRED
 
 # ============================================
 # BUILD CHROMADB QUERY FROM INCIDENT
@@ -712,6 +718,64 @@ def validate_task_plan_node(state: IncidentState) -> IncidentState:
     }
     
 # ============================================================
+# LANGGRAPH: HUMAN APPROVAL
+#
+# After planning, the thread stops in front of triage_gate while the agents
+# triage and investigate. The orchestrator then continues the SAME thread:
+#
+#   triage_gate -> auto      -> dispatch_response
+#               -> none      -> END
+#               -> approval  -> human_approval (interrupt, waits for a person)
+#                                 APPROVED -> dispatch_response
+#                                 else     -> reject_response
+# ============================================================
+
+# Filled by orchestrator.workflow: approval_status(id), release(id), reject(incident, status)
+workflow_hooks = {}
+
+
+def thread_id(incident_id: str) -> str:
+    return incident_id
+
+
+def _config(incident_id: str) -> dict:
+    return {"configurable": {"thread_id": thread_id(incident_id)}}
+
+
+def triage_gate_node(state: IncidentState) -> IncidentState:
+    return {"response_mode": state.get("response_mode") or "none"}
+
+
+def route_after_triage(state: IncidentState) -> str:
+    return {"approval": "human_approval", "auto": "dispatch_response"}.get(state.get("response_mode"), "end")
+
+
+def human_approval_node(state: IncidentState) -> IncidentState:
+    # Execution stops here and is saved in Redis. What the resume call passes
+    # in is ignored: the decision is read again from PostgreSQL.
+    interrupt({"approval_id": state["approval_id"], "waiting_for": "analyst"})
+    status = workflow_hooks["approval_status"](state["approval_id"])
+    if status not in ("APPROVED", "REJECTED", "EXPIRED"):
+        raise RuntimeError(f"approval {state['approval_id']} is {status}; not resuming")
+    return {"decision": status}
+
+
+def route_after_decision(state: IncidentState) -> str:
+    return "dispatch_response" if state.get("decision") == "APPROVED" else "reject_response"
+
+
+def dispatch_response_node(state: IncidentState) -> IncidentState:
+    if state.get("response_mode") == "approval" and not workflow_hooks["release"](state["approval_id"]):
+        raise RuntimeError("the approval is no longer valid; nothing was released")
+    return {"stage": "completed"}
+
+
+def reject_response_node(state: IncidentState) -> IncidentState:
+    workflow_hooks["reject"](state["incident_id"], state["decision"])
+    return {"stage": "completed"}
+
+
+# ============================================================
 # BUILD LANGGRAPH
 # ============================================================
 
@@ -787,12 +851,12 @@ def build_incident_graph():
     )
 
     # --------------------------------------------------------
-    # Fast path goes directly to END
+    # Fast path skips the LLM
     # --------------------------------------------------------
 
     workflow.add_edge(
         "fast_path",
-        END,
+        "triage_gate",
     )
 
     # --------------------------------------------------------
@@ -806,15 +870,27 @@ def build_incident_graph():
 
     workflow.add_edge(
         "validate",
-        END,
+        "triage_gate",
     )
+
+    workflow.add_node("triage_gate", triage_gate_node)
+    workflow.add_node("human_approval", human_approval_node)
+    workflow.add_node("dispatch_response", dispatch_response_node)
+    workflow.add_node("reject_response", reject_response_node)
+    workflow.add_conditional_edges("triage_gate", route_after_triage, {
+        "human_approval": "human_approval", "dispatch_response": "dispatch_response", "end": END})
+    workflow.add_conditional_edges("human_approval", route_after_decision, {
+        "dispatch_response": "dispatch_response", "reject_response": "reject_response"})
+    workflow.add_edge("dispatch_response", END)
+    workflow.add_edge("reject_response", END)
 
     # --------------------------------------------------------
     # Compile with persistent Redis checkpointing
     # --------------------------------------------------------
 
     compiled_graph = workflow.compile(
-        checkpointer=checkpointer
+        checkpointer=checkpointer,
+        interrupt_before=["triage_gate"],
     )
 
     print(
@@ -951,6 +1027,44 @@ def resume_checkpoint(incident_id: str) -> dict:
     )
 
     return resumed_task_plan
+
+def _continue(incident_id: str, incident: dict, plan: dict, **values):
+    """Finish triage_gate with these values and run on from there. Also works
+    for a thread with no checkpoint (fallback plan, or Redis was emptied)."""
+    incident_graph.update_state(_config(incident_id), {
+        "incident_id": incident_id, "incident": incident or {}, "task_plan": plan or {},
+        "stage": "completed", **values}, as_node="triage_gate")
+    incident_graph.invoke(None, config=_config(incident_id))
+
+
+def route_without_approval(incident_id: str, plan: dict, mode: str):
+    _continue(incident_id, {}, plan, response_mode=mode, approval_id="", decision="")
+
+
+def waiting_for_approval(incident_id: str, approval_id: str) -> bool:
+    snap = incident_graph.get_state(_config(incident_id))
+    return "human_approval" in (snap.next or ()) and snap.values.get("approval_id") == approval_id
+
+
+def pause_for_approval(incident_id: str, incident: dict, plan: dict, approval_id: str):
+    if waiting_for_approval(incident_id, approval_id):
+        return
+    _continue(incident_id, incident, plan, response_mode="approval", approval_id=approval_id, decision="")
+    if not waiting_for_approval(incident_id, approval_id):
+        raise RuntimeError(f"LangGraph did not pause for {incident_id}")
+    print(f"[LANGGRAPH] {incident_id} paused before the response, waiting for an analyst")
+
+
+def resume_after_decision(incident_id: str, incident: dict, plan: dict, approval_id: str):
+    """Continue the paused thread from its checkpoint; planning is not repeated."""
+    snap = incident_graph.get_state(_config(incident_id))
+    if snap.values.get("approval_id") == approval_id and snap.values.get("decision"):
+        if snap.next:  # stopped right after the decision was read
+            incident_graph.invoke(None, config=_config(incident_id))
+        return
+    pause_for_approval(incident_id, incident, plan, approval_id)
+    incident_graph.invoke(Command(resume={"approval_id": approval_id}), config=_config(incident_id))
+
 
 def extract_json_from_output(output: str, incident: dict) -> dict:
     """
