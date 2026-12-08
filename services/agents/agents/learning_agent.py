@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 
 from shared import settings
 from shared.notifications import emit
+from shared.learning_log import record as log_learning, timer
 
 from shared.constants import (
     AGENT_LEARNING,
@@ -318,11 +319,15 @@ class LearningAgent:
             finally:
                 conn.close()
             print(f"[learning] metrics {incident_id}: MTTD={mttd}s MTTR={mttr}s FP={false_positive}")
+            log_learning("metrics_recorded", "ok", incident_id,
+                         "Time to detect and time to respond saved to the metrics table",
+                         mttd_seconds=mttd, mttr_seconds=mttr, false_positive=false_positive)
             emit(f"learned:{incident_id}", "incident_learned", "Metrics recorded",
                  [("Time to detect (s)", mttd), ("Time to respond (s)", mttr), ("False alarm", false_positive)],
                  incident_id=incident_id, slack=False)
         except Exception as e:
             print(f"[learning] Could not write metrics for {incident_id}: {e}")
+            log_learning("metrics_recorded", "failed", incident_id, f"{type(e).__name__}: {e}")
 
     # ============================================================
     # PERSIST POSTMORTEM (NEW)
@@ -615,6 +620,8 @@ class LearningAgent:
 
         except Exception as e:
             print(f"[learning] ChromaDB store error: {e}")
+            log_learning("embedding_indexed", "failed", incident_id,
+                         f"Could not reach the orchestrator's memory service: {type(e).__name__}")
             return False
 
     # ============================================================
@@ -624,7 +631,7 @@ class LearningAgent:
     def update_rule_tuning(self, incident: dict, false_positive: bool):
 
         if not false_positive:
-            return
+            return None
 
         raw_event = incident.get("raw_event") or {}
         rule_tuning_incident = {
@@ -640,8 +647,10 @@ class LearningAgent:
                 )
             finally:
                 conn.close()
+            return True
         except Exception as e:
             print(f"[learning] Rule-tuning update failed: {e}")
+            return str(e)
 
     # ============================================================
     # GENERATE POSTMORTEM
@@ -738,21 +747,39 @@ Keep it under 300 words.
         incident_id = incident["incident_id"]
 
         print(f"\n[learning] Processing closed incident: {incident_id}")
+        started = time.monotonic()
 
-        enriched_incident = self._enrich_incident(incident)
-        agent_actions = self.get_agent_actions(incident_id)
+        with timer() as t:
+            enriched_incident = self._enrich_incident(incident)
+            agent_actions = self.get_agent_actions(incident_id)
+        log_learning("ingested", "ok", incident_id,
+                     f"Closed incident read from PostgreSQL with {len(agent_actions)} agent result(s)",
+                     t.ms, severity=incident.get("severity"),
+                     rule=incident.get("rule_description"), agent_results=len(agent_actions))
 
-        behavioral_timeline = self.build_behavioral_timeline(
-            enriched_incident, agent_actions
-        )
+        with timer() as t:
+            behavioral_timeline = self.build_behavioral_timeline(
+                enriched_incident, agent_actions
+            )
+            outcome = self.determine_outcome(agent_actions)
+            false_positive = self.determine_false_positive(agent_actions, incident)
         print(f"[learning] Timeline: {behavioral_timeline[:150]}...")
+        features = [k for k in ("source_ip", "hostname", "username", "mitre_technique", "mitre_tactic",
+                                "rule_id", "kill_chain_stages", "geo_country", "asset_criticality")
+                    if enriched_incident.get(k)]
+        log_learning("features_extracted", "ok", incident_id,
+                     f"Behavioural timeline built ({len(behavioral_timeline)} characters), "
+                     f"outcome {outcome}, false alarm: {'yes' if false_positive else 'no'}",
+                     t.ms, features=features, outcome=outcome, false_positive=false_positive,
+                     timeline_preview=behavioral_timeline[:300])
 
-        outcome = self.determine_outcome(agent_actions)
-        false_positive = self.determine_false_positive(agent_actions, incident)
+        tuned = self.update_rule_tuning(incident, false_positive)
+        if tuned is not None:
+            log_learning("rule_tuning", "ok" if tuned is True else "failed", incident_id,
+                         "False-alarm count updated for the rule" if tuned is True else f"Rule tuning failed: {tuned}")
 
-        self.update_rule_tuning(incident, false_positive)
-
-        first_ts, was_ok = self.wait_for_first_verification(incident_id)
+        with timer() as t:
+            first_ts, was_ok = self.wait_for_first_verification(incident_id)
 
         if first_ts is None:
             resolution_minutes = None
@@ -760,6 +787,8 @@ Keep it under 300 words.
                 f"[learning] No verification result for {incident_id} - "
                 f"MTTR stored as not applicable"
             )
+            log_learning("verification_wait", "skipped", incident_id,
+                         "No verified change to wait for; resolution time not applicable", t.ms)
         else:
             resolution_minutes = self.compute_resolution_minutes(
                 incident["created_at"], first_ts
@@ -768,6 +797,10 @@ Keep it under 300 words.
                 f"[learning] MTTR={resolution_minutes}min "
                 f"(first_{'ok' if was_ok else 'verified'}_at={first_ts})"
             )
+            log_learning("verification_wait", "ok" if was_ok else "failed", incident_id,
+                         f"Resolution time {resolution_minutes} min "
+                         f"({'first check passed' if was_ok else 'checked, but never confirmed in place'})",
+                         t.ms, resolution_minutes=resolution_minutes, verified_ok=was_ok)
 
         self._record_metrics(incident, enriched_incident, agent_actions,
                              first_ts if was_ok else None, false_positive)
@@ -792,10 +825,19 @@ Keep it under 300 words.
                 f"incident remains CLOSED (not marked learned) and will "
                 f"be retried on the next polling cycle"
             )
+            log_learning("failed", "failed", incident_id,
+                         "Knowledge could not be stored in ChromaDB; the incident stays closed "
+                         "and is retried on the next cycle",
+                         round((time.monotonic() - started) * 1000))
             return False
 
         print("[learning] Generating post-mortem report...")
-        postmortem = self.generate_postmortem(enriched_incident, agent_actions)
+        with timer() as t:
+            postmortem = self.generate_postmortem(enriched_incident, agent_actions)
+        pm_failed = str(postmortem).startswith("Post-mortem generation failed")
+        log_learning("postmortem_generated", "failed" if pm_failed else "ok", incident_id,
+                     str(postmortem)[:200] if pm_failed else f"Post-mortem written by the LLM ({len(str(postmortem))} characters)",
+                     t.ms, model=settings.OLLAMA_MODEL)
 
         self.redis_client.setex(
             f"postmortem:{incident_id}", 86400 * 7, postmortem
@@ -818,8 +860,14 @@ Keep it under 300 words.
         # FIX: persist to Postgres rule_tuning regardless of false_positive
         # status - previously only update_rule_tuning() (FP-only) wrote here.
         self._persist_rule_recommendations(enriched_incident, recommendations)
+        log_learning("recommendations", "ok", incident_id,
+                     f"{len(recommendations)} rule-tuning suggestion(s)" if recommendations
+                     else "No rule-tuning suggestion needed",
+                     count=len(recommendations), types=[r.get("type") for r in recommendations])
 
         self._mark_learned(incident_id, false_positive)
+        log_learning("learned", "ok", incident_id, "Incident marked as learned",
+                     round((time.monotonic() - started) * 1000), false_positive=false_positive)
 
         print(f"[learning] Learning complete for {incident_id}")
 
@@ -830,6 +878,7 @@ Keep it under 300 words.
             self.process_closed_incident(incident)
         except Exception as e:
             print(f"[learning] Error processing {incident.get('incident_id')}: {e}")
+            log_learning("failed", "failed", incident.get("incident_id"), f"{type(e).__name__}: {e}")
         finally:
             with self.in_flight_lock:
                 self.in_flight.discard(incident["incident_id"])

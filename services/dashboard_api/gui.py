@@ -150,3 +150,89 @@ def agents(query, redis_client, health, hours: int, limit: int):
                        last_action="incident learned" if learned["n"] else None)
         out.append(row)
     return {"agents": out, "tasks": tasks[:max(1, min(limit, 500))]}
+
+
+# The Learning Agent's real steps, in the order it runs them. Retrieval is done by
+# the orchestrator while planning, with the knowledge the Learning Agent stored.
+LEARNING_STAGES = [
+    ("ingested", "Incident ingested"),
+    ("features_extracted", "Features extracted"),
+    ("verification_wait", "Outcome verified"),
+    ("metrics_recorded", "Metrics recorded"),
+    ("embedding_generated", "Embedding generated"),
+    ("embedding_indexed", "Indexed in ChromaDB"),
+    ("postmortem_generated", "Post-mortem written"),
+    ("recommendations", "Rule suggestions"),
+    ("learned", "Marked learned"),
+]
+KNOWLEDGE_STAGES = [("retrieval", "Knowledge retrieved"), ("fp_pattern_stored", "False-alarm pattern stored"),
+                    ("rule_tuning", "Rule tuning updated"), ("failed", "Learning failed")]
+
+
+def learning(query, memory: dict, hours: int):
+    start = since(hours)
+    stages = {r["stage"]: r for r in query("""
+        SELECT stage,
+               COUNT(*) FILTER (WHERE status = 'ok') AS ok,
+               COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+               COUNT(*) FILTER (WHERE status = 'skipped') AS skipped,
+               MAX(created_at) AS last_at,
+               MAX(created_at) FILTER (WHERE status = 'ok') AS last_ok_at,
+               ROUND(AVG(duration_ms) FILTER (WHERE status = 'ok')) AS avg_ms
+        FROM learning_events WHERE created_at >= %s GROUP BY stage""", (start,))}
+
+    def stage_rows(spec):
+        return [{"stage": k, "label": label, **{f: (stages.get(k) or {}).get(f) for f in
+                                                ("ok", "failed", "skipped", "last_at", "last_ok_at", "avg_ms")}}
+                for k, label in spec]
+
+    def n(stage, field="ok"):
+        return (stages.get(stage) or {}).get(field) or 0
+
+    inc = query("""
+        SELECT COUNT(*) FILTER (WHERE learned_at >= %s) AS learned,
+               COUNT(*) FILTER (WHERE learned_at IS NULL AND status = 'closed') AS waiting,
+               COUNT(*) FILTER (WHERE learned_at IS NOT NULL) AS learned_ever,
+               MAX(learned_at) AS last_learned
+        FROM incidents""", (start,), one=True)
+    retrieval = query("""
+        SELECT COUNT(*) FILTER (WHERE (data->>'kept')::int > 0) AS with_matches,
+               COUNT(*) FILTER (WHERE (data->>'false_positive_match')::boolean) AS fp_matches,
+               ROUND(AVG((data->>'top_similarity')::numeric), 3) AS avg_top_similarity
+        FROM learning_events WHERE stage = 'retrieval' AND status = 'ok' AND created_at >= %s""", (start,), one=True)
+    dims = query("""SELECT data->>'dimensions' AS d, data->>'model' AS m FROM learning_events
+                    WHERE stage = 'embedding_generated' AND status = 'ok' ORDER BY id DESC LIMIT 1""", one=True)
+    days = query("""
+        SELECT date_trunc('day', created_at) AS t,
+               COUNT(*) FILTER (WHERE status = 'ok' AND stage IN ('embedding_indexed', 'fp_pattern_stored')) AS stored,
+               COUNT(*) FILTER (WHERE status = 'ok' AND stage = 'retrieval') AS retrieved,
+               COUNT(*) FILTER (WHERE status = 'failed') AS failed
+        FROM learning_events WHERE created_at >= %s AND created_at >= NOW() - INTERVAL '14 days'
+        GROUP BY 1 ORDER BY 1""", (start,))
+    return {
+        "memory": memory,
+        "tracking_since": query("SELECT MIN(created_at) AS t FROM learning_events", one=True)["t"],
+        "totals": {
+            "processed": inc["learned"], "processed_ever": inc["learned_ever"], "waiting": inc["waiting"],
+            "last_learned": inc["last_learned"],
+            "embeddings_generated": n("embedding_generated") + n("fp_pattern_stored"),
+            "embeddings_indexed": n("embedding_indexed") + n("fp_pattern_stored"),
+            "indexing_failed": n("embedding_indexed", "failed") + n("embedding_generated", "failed"),
+            "retrievals": n("retrieval"), "retrievals_with_matches": retrieval["with_matches"],
+            "fp_matches": retrieval["fp_matches"], "avg_top_similarity": retrieval["avg_top_similarity"],
+            "postmortems": query("SELECT COUNT(*) AS n FROM postmortems WHERE created_at >= %s", (start,), one=True)["n"],
+            "recommendations": query("SELECT COUNT(*) AS n FROM rule_tuning WHERE created_at >= %s", (start,), one=True)["n"],
+            "failures": sum((r.get("failed") or 0) for r in stages.values()),
+            "embedding_dimensions": int(dims["d"]) if dims and dims["d"] else None,
+            "embedding_model": (dims or {}).get("m") or memory.get("embedding_model"),
+        },
+        "pipeline": stage_rows(LEARNING_STAGES),
+        "knowledge": stage_rows(KNOWLEDGE_STAGES),
+        "days": days,
+        "waiting": query("""SELECT incident_id, rule_description, severity, closed_at FROM incidents
+                            WHERE status = 'closed' AND learned_at IS NULL ORDER BY closed_at NULLS LAST LIMIT 10"""),
+        "events": query("""SELECT id, incident_id, stage, status, actor, detail, duration_ms, data, created_at
+                           FROM learning_events WHERE created_at >= %s ORDER BY id DESC LIMIT 80""", (start,)),
+        "failures": query("""SELECT id, incident_id, stage, actor, detail, created_at FROM learning_events
+                             WHERE status = 'failed' AND created_at >= %s ORDER BY id DESC LIMIT 15""", (start,)),
+    }

@@ -22,6 +22,10 @@ load_dotenv()
 import chromadb
 from chromadb.utils import embedding_functions
 
+from shared.learning_log import record as log_learning, timer
+
+EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+
 INCIDENT_SIMILARITY_THRESHOLD = float(
     os.getenv(
         "INCIDENT_SIMILARITY_THRESHOLD",
@@ -86,7 +90,7 @@ def _try_init() -> bool:
             if _embedding_fn is None:
                 _embedding_fn = (
                     embedding_functions.SentenceTransformerEmbeddingFunction(
-                        model_name="all-MiniLM-L6-v2"
+                        model_name=EMBEDDING_MODEL
                     )
                 )
 
@@ -184,9 +188,29 @@ def store_incident(
         print(
             f"[MEMORY] Not stored (ChromaDB unavailable): {incident_id}"
         )
+        log_learning("embedding_indexed", "failed", incident_id,
+                     f"ChromaDB unavailable: {_last_error or 'not ready'}",
+                     actor="memory", collection="incidents")
+        return False
+
+    # The embedding is computed here (not implicitly inside add()) so the
+    # dashboard can show that it really happened, how long it took and its size.
+    try:
+        with timer() as t:
+            vector = _embedding_fn([behavioral_timeline])
+        dims = len(vector[0])
+        log_learning("embedding_generated", "ok", incident_id,
+                     f"{dims}-dimension vector from a {len(behavioral_timeline)}-character timeline",
+                     t.ms, actor="memory", model=EMBEDDING_MODEL, dimensions=dims,
+                     characters=len(behavioral_timeline))
+    except Exception as e:
+        print(f"Embedding failed for {incident_id}: {e}")
+        log_learning("embedding_generated", "failed", incident_id, f"{type(e).__name__}: {e}",
+                     actor="memory", model=EMBEDDING_MODEL)
         return False
 
     try:
+        t0 = time.monotonic()
         existing = _incidents_collection.get(ids=[incident_id])
         metadata = {
             "incident_id": incident_id,
@@ -202,15 +226,24 @@ def store_incident(
             print(f"Incident {incident_id} already in ChromaDB, updating...")
             _incidents_collection.update(
                 ids=[incident_id],
+                embeddings=vector,
                 documents=[behavioral_timeline],
                 metadatas=[metadata]
             )
         else:
             _incidents_collection.add(
                 ids=[incident_id],
+                embeddings=vector,
                 documents=[behavioral_timeline],
                 metadatas=[metadata]
             )
+        size = _incidents_collection.count()
+        log_learning("embedding_indexed", "ok", incident_id,
+                     f"{'Updated' if existing['ids'] else 'Added'} in the incidents collection "
+                     f"({size} records now)", round((time.monotonic() - t0) * 1000),
+                     actor="memory", collection="incidents",
+                     operation="update" if existing["ids"] else "add", collection_size=size,
+                     outcome=outcome, false_positive=bool(false_positive))
 
         print(f"Stored incident {incident_id} in ChromaDB incidents collection")
         print(f"  Outcome: {outcome}")
@@ -219,6 +252,8 @@ def store_incident(
 
     except Exception as e:
         print(f"Error storing incident {incident_id}: {e}")
+        log_learning("embedding_indexed", "failed", incident_id, f"{type(e).__name__}: {e}",
+                     actor="memory", collection="incidents")
         return False
 
 # ============================================
@@ -231,6 +266,8 @@ def store_false_positive(incident_id: str, behavioral_pattern: str, reason: str 
             f"[MEMORY] False positive not stored "
             f"(ChromaDB unavailable): {incident_id}"
         )
+        log_learning("fp_pattern_stored", "failed", incident_id, "ChromaDB unavailable",
+                     actor="memory", collection="false_positives")
         return False
 
     try:
@@ -241,6 +278,7 @@ def store_false_positive(incident_id: str, behavioral_pattern: str, reason: str 
             print(f"FP pattern {fp_id} already exists")
             return True
 
+        t0 = time.monotonic()
         _false_positives_collection.add(
             ids=[fp_id],
             documents=[behavioral_pattern],
@@ -251,6 +289,11 @@ def store_false_positive(incident_id: str, behavioral_pattern: str, reason: str 
             }]
         )
 
+        size = _false_positives_collection.count()
+        log_learning("fp_pattern_stored", "ok", incident_id,
+                     f"False-alarm pattern embedded and added ({size} patterns now)",
+                     round((time.monotonic() - t0) * 1000), actor="memory",
+                     collection="false_positives", collection_size=size, model=EMBEDDING_MODEL)
         print(f"Stored false positive pattern for {incident_id}")
         print(f"  Reason: {reason}")
         print(f"  Future similar incidents will get -2 severity discount")
@@ -258,6 +301,8 @@ def store_false_positive(incident_id: str, behavioral_pattern: str, reason: str 
 
     except Exception as e:
         print(f"Error storing false positive: {e}")
+        log_learning("fp_pattern_stored", "failed", incident_id, f"{type(e).__name__}: {e}",
+                     actor="memory", collection="false_positives")
         return False
 
 # ============================================
@@ -380,7 +425,8 @@ def _format_fp_result(results, similarity_threshold: float) -> dict:
 # COMBINED RETRIEVAL (embeds query ONCE, queries both collections)
 # ============================================
 
-def retrieve_context(query: str, n_results: int = 3, fp_similarity_threshold: float = 0.80) -> dict:
+def retrieve_context(query: str, n_results: int = 3, fp_similarity_threshold: float = 0.80,
+                     incident_id=None) -> dict:
     """
     Single entry point for the orchestrator hot path. Embeds `query`
     exactly once via the shared embedding function, then reuses that
@@ -397,12 +443,16 @@ def retrieve_context(query: str, n_results: int = 3, fp_similarity_threshold: fl
     (memory_available=False) so incident processing is never blocked.
     """
     if not _ensure_ready():
+        log_learning("retrieval", "failed", incident_id,
+                     f"ChromaDB unavailable: {_last_error or 'not ready'}", actor="orchestrator")
         return {
             "similar_incidents": [],
             "fp_check": {"is_false_positive_pattern": False},
             "memory_available": False,
         }
 
+    t0 = time.monotonic()
+    candidates, best = 0, None
     try:
         # embedding_fn(["text", ...]) -> list of vectors (Chroma's
         # EmbeddingFunction __call__ contract).
@@ -425,6 +475,8 @@ def retrieve_context(query: str, n_results: int = 3, fp_similarity_threshold: fl
             )
 
             similar_incidents = _format_similar(results)
+            candidates = len(similar_incidents)
+            best = max((x["similarity"] for x in similar_incidents), default=None)
 
             similar_incidents = [
                 incident
@@ -456,6 +508,15 @@ def retrieve_context(query: str, n_results: int = 3, fp_similarity_threshold: fl
     except Exception as e:
         print(f"FP check error: {e}")
 
+    kept = len(similar_incidents)
+    log_learning(
+        "retrieval", "ok", incident_id,
+        f"{kept} similar past incident{'s' if kept != 1 else ''} used as context"
+        + (" · matches a known false alarm" if fp_check.get("is_false_positive_pattern") else ""),
+        round((time.monotonic() - t0) * 1000), actor="orchestrator",
+        candidates=candidates, kept=kept, threshold=INCIDENT_SIMILARITY_THRESHOLD,
+        top_similarity=best, matches=[x["incident_id"] for x in similar_incidents],
+        false_positive_match=bool(fp_check.get("is_false_positive_pattern")))
     return {
         "similar_incidents": similar_incidents,
         "fp_check": fp_check,
@@ -513,11 +574,20 @@ def get_memory_stats() -> dict:
         }
 
     try:
+        # seed_chromadb.py stores its examples as HIST-nnn through store_incident(),
+        # which marks everything synthetic="false", so the id is the reliable sign.
+        try:
+            ids = _incidents_collection.get(include=[])["ids"]
+            real = sum(1 for i in ids if not str(i).startswith("HIST-"))
+        except Exception:
+            real = None
         return {
             "available": True,
             "error": None,
             "incidents_count": _incidents_collection.count(),
+            "learned_incidents_count": real,
             "false_positives_count": _false_positives_collection.count(),
+            "embedding_model": EMBEDDING_MODEL,
             "chromadb_path": CHROMADB_PATH,
         }
     except Exception as e:

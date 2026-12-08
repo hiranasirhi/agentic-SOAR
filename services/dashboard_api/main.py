@@ -47,6 +47,7 @@ from shared.constants import ALL_AGENTS, APPROVAL_GATED_AGENTS, REDIS_AGENT_HEAR
 import auth
 import gui
 import live
+import report
 
 ORCHESTRATOR_URL = settings.ORCHESTRATOR_URL
 CORS_ORIGINS = [o.strip() for o in settings.env("DASHBOARD_CORS_ORIGINS", default="").split(",") if o.strip()]
@@ -304,6 +305,26 @@ def incident_timeline(incident_id: str, request: Request):
     return orchestrator("GET", f"/api/v1/incidents/{quote(incident_id, safe='')}/timeline", request)
 
 
+@app.get("/api/incidents/{incident_id}/report.pdf")
+def incident_report(incident_id: str, request: Request):
+    """PDF report of one incident, built from its stored records only."""
+    data = incident_detail(incident_id)
+    try:
+        timeline = incident_timeline(incident_id, request).get("timeline") or []
+    except HTTPException:
+        timeline = []  # the report still has everything PostgreSQL holds
+    events = query("""SELECT stage, status, detail, created_at FROM learning_events
+                      WHERE incident_id = %s ORDER BY id""", (incident_id,))
+    try:
+        pdf = report.build(data, timeline, events, auth.current_user(request) or "analyst")
+    except Exception as e:
+        print(f"[report] PDF for {incident_id} failed: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=500, detail="The PDF report could not be generated.")
+    name = "".join(c if c.isalnum() or c in "-_" else "_" for c in incident_id)
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="PROTEGO-{name}.pdf"', "Cache-Control": "no-store"})
+
+
 def _analyst(request: Request, claimed: str) -> str:
     """With login on, the session decides who acted, not the request body."""
     return auth.current_user(request) if auth.ENABLED else ((claimed or "").strip()[:80] or "analyst")
@@ -476,6 +497,16 @@ def overview(hours: int = 720):
 @app.get("/api/activity")
 def activity(limit: int = 100):
     return {"events": gui.activity(query, limit)}
+
+
+@app.get("/api/learning")
+def learning_activity(hours: int = 720):
+    """What the Learning Agent and the ChromaDB knowledge base really did."""
+    try:
+        memory = orchestrator("GET", "/memory/stats")
+    except HTTPException as e:
+        memory = {"available": False, "error": str(e.detail)[:200]}
+    return gui.learning(query, memory, hours)
 
 
 @app.get("/api/agents/activity")
