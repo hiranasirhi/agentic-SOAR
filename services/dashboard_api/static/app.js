@@ -1,4 +1,4 @@
-import { html, api, ago, when, time, secs, words, band, sev, chip, empty, taskMeta, taskChip, statusChip, approvalChip, STATUS, SEV, lineChart, donut, bars, icons, date } from './lib.js';
+import { html, api, ago, when, time, secs, words, band, sev, chip, empty, taskMeta, taskChip, statusChip, approvalChip, STATUS, SEV, lineChart, donut, bars, columns, icons, svgIcon, date } from './lib.js';
 
 const $ = s => document.querySelector(s);
 const main = $('#main');
@@ -190,7 +190,8 @@ const detail = {
     const report = results.find(r => r.agent_name === 'notification')?.output?.analyst_report;
     const row = (k, v) => v !== null && v !== undefined && v !== '' && html`<dt>${k}</dt><dd>${v}</dd>`;
     return html`<div class="head"><div><a href="#/incidents">‹ All incidents</a><h1>${i.rule_description ?? 'Incident'}</h1><p><span class="mono">${id}</span></p></div>
-      <div class="controls">${sev(i.severity)} ${statusChip(i.status)} ${approvalChip(i.approval_status)} ${i.false_positive ? chip('False alarm') : html`<button class="btn" data-fp="${id}">Mark as false alarm</button>`}</div></div>
+      <div class="controls">${sev(i.severity)} ${statusChip(i.status)} ${approvalChip(i.approval_status)} ${i.false_positive ? chip('False alarm') : html`<button class="btn" data-fp="${id}">Mark as false alarm</button>`}
+        <a class="btn primary" href="/api/incidents/${enc(id)}/report.pdf" download title="Download a PDF report of this incident">${svgIcon.download}Download PDF Report</a></div></div>
     ${ap?.status === 'PENDING' && date(ap.expires_at) > Date.now() ? decisionCard({ ...i, ...ap, case_url: d.case?.case_url, case_number: d.case?.case_number }) : ''}
     <section class="card" style="margin-bottom:18px"><div class="steps">${steps.map(([n, t, s]) => html`<div class="step ${t}"><b>${n}</b>${s}</div>`)}</div></section>
     <div class="grid">
@@ -241,9 +242,77 @@ const agents = {
   render: ({ a, r }) => html`${head('Agent Activity', 'Six AI agents, what each one is doing, and how it has performed', hoursSelect())}
     <div class="grid">${a.agents.map(g => { const s = g.states, t = g.running[0]; return html`<section class="card c4 agent"><div class="agent-h">${icons[g.agent] ?? icons.check}<div style="flex:1"><b>${g.agent}</b><span class="muted small">${JOB[g.agent] ?? ''}</span></div>${g.alive ? chip(t ? 'Working' : 'Online', t ? 'run' : 'ok') : chip('Offline', 'bad')}</div>
       <div class="stat"><div><b>${s.completed ?? 0}</b>completed</div><div><b>${s.failed ?? 0}</b>failed</div><div><b>${s.pending ?? 0}</b>pending</div><div><b>${(s.held ?? 0) + (s.skipped ?? 0) + (s.cancelled ?? 0)}</b>not run</div></div>
-      <p class="small muted">${t ? html`Now: ${words(t.action)} for ${incLink(t.incident_id)}` : g.last_at ? html`Last: ${words(g.last_action)}, ${ago(g.last_at)}` : 'No work in this period'}</p></section>`; })}</div>
+      <p class="small muted">${t ? html`Now: ${words(t.action)} for ${incLink(t.incident_id)}` : g.last_at ? html`Last: ${words(g.last_action)}, ${ago(g.last_at)}` : 'No work in this period'}</p>${g.agent === 'learning' ? html`<a class="small" href="#/learning">See every learning step, embedding and ChromaDB update ›</a>` : ''}</section>`; })}</div>
     <div class="grid"><section class="card c7"><div class="card-h"><h2>Task history</h2></div>${a.tasks.length ? html`<div class="scroll"><table><thead><tr><th>Agent</th><th>Task</th><th>Incident</th><th>Result</th><th>Time</th></tr></thead><tbody>${a.tasks.slice(0, 40).map(t => html`<tr><td><b>${words(t.agent)}</b></td><td>${words(t.action)}${t.error ? html`<div class="small muted">${words(t.error).slice(0, 110)}</div>` : ''}</td><td>${incLink(t.incident_id)}</td><td>${taskChip(t.state)}</td><td>${time(t.at)}</td></tr>`)}</tbody></table></div>` : empty('No tasks in this period', 'Pick a longer period or wait for an incident.')}</section>
     <section class="card c5"><div class="card-h"><h2>How the orchestrator decided</h2></div>${r.decisions.length ? r.decisions.map(x => html`<details data-keep="d-${x.incident_id}-${x.created_at}"><summary>${sev(x.severity)} <span style="flex:1;min-width:140px">${x.rule_description ?? x.incident_id}</span> ${chip(isLLM(x) ? 'Orchestrator plan' : 'Fallback rules', isLLM(x) ? 'ok' : 'warn')}</summary><p style="margin-top:8px">${x.reasoning_summary ?? 'No reason recorded.'}</p><p class="small muted" style="margin-top:6px">Agents: ${(x.task_plan?.agent_sequence ?? []).join(' → ')} · ${ago(x.created_at)} · ${incLink(x.incident_id)}</p></details>`) : empty('No decisions yet', 'Each plan is explained here.')}</section></div>`,
+};
+
+// ---------- learning agent: every step it really ran, from the learning_events table
+const ACTOR = { memory: 'ChromaDB', orchestrator: 'Orchestrator', learning: 'Learning agent' };
+const ms = v => v === null || v === undefined ? '' : v < 1000 ? `${Math.round(v)} ms` : secs(v / 1000);
+const pct = (a, b) => b ? `${Math.round(a / b * 100)}%` : '–';
+function stageBox(s) {
+  const ok = +s.ok || 0, bad = +s.failed || 0, skip = +s.skipped || 0, total = ok + bad + skip;
+  const latestFailed = bad && s.last_at && s.last_at !== s.last_ok_at;
+  const tone = !total ? 'idle' : latestFailed ? 'bad' : 'ok';
+  return html`<div class="lstep ${tone}" data-tip="${s.label}|${ok} done · ${bad} failed${skip ? ` · ${skip} skipped` : ''}${s.avg_ms !== null && s.avg_ms !== undefined ? `|average ${ms(+s.avg_ms)}` : ''}">
+    <b>${s.label}</b><div class="n num">${total ? ok : '–'}</div>
+    <small>${total ? html`${bad ? html`<span class="t-bad">${bad} failed</span> · ` : ''}${s.last_at ? ago(s.last_at) : ''}` : 'not run yet'}</small>
+    <div class="bar-s">${total ? html`<i style="width:${ok / total * 100}%;background:var(--accent)"></i><i style="width:${skip / total * 100}%;background:var(--faint)"></i><i style="width:${bad / total * 100}%;background:var(--red)"></i>` : ''}</div></div>`;
+}
+function learningFeed(events, labels) {
+  if (!events.length) return empty('No learning activity yet', 'Each step appears here the moment the learning agent or ChromaDB runs it.');
+  return html`<ul class="feed" style="max-height:560px">${events.map(e => html`<li><span class="d ${{ ok: 'ok', failed: 'bad', skipped: 'warn' }[e.status] ?? ''}"></span>
+    <p><b>${labels[e.stage] ?? words(e.stage)}</b><span class="tag">${ACTOR[e.actor] ?? e.actor}</span>${e.status === 'failed' ? html` <span class="t-bad">failed</span>` : ''}
+      <br><span class="muted">${e.detail ?? ''}${e.duration_ms !== null ? ` · ${ms(e.duration_ms)}` : ''}</span>
+      ${e.stage === 'retrieval' && e.data?.matches?.length ? html`<br><span class="small muted">Matched: ${e.data.matches.join(', ')}${e.data.top_similarity !== null && e.data.top_similarity !== undefined ? ` (best similarity ${Math.round(e.data.top_similarity * 100)}%)` : ''}</span>` : ''}
+      ${e.incident_id ? html` <a class="small" href="#/incident/${enc(e.incident_id)}">${e.incident_id}</a>` : ''}</p>${time(e.created_at)}</li>`)}</ul>`;
+}
+const learning = {
+  load: () => api(`/learning?hours=${state.hours}`),
+  render: d => {
+    const t = d.totals, m = d.memory ?? {}, labels = Object.fromEntries([...d.pipeline, ...d.knowledge].map(s => [s.stage, s.label]));
+    const seeded = m.available && m.learned_incidents_count !== null && m.learned_incidents_count !== undefined ? m.incidents_count - m.learned_incidents_count : null;
+    const lastStore = d.pipeline.find(s => s.stage === 'embedding_indexed');
+    return html`${head('Learning Agent', 'How PROTEGO turns closed incidents into knowledge it reuses for the next attack', hoursSelect())}
+    ${d.tracking_since ? '' : html`<section class="card" style="margin-bottom:18px"><p class="muted">No learning step has been recorded yet. Steps are tracked from this version on; the counts below that come from incidents and ChromaDB are complete.</p></section>`}
+    <div class="grid">
+      ${kpi({ label: 'Incidents Learned', value: t.processed, sub: `in this period · ${t.processed_ever} in total · ${t.waiting} waiting`, icon: icons.learning, href: '#/learning', lead: true })}
+      ${kpi({ label: 'Embeddings Generated', value: t.embeddings_generated, sub: t.embedding_dimensions ? `${t.embedding_dimensions}-dimension vectors · ${t.embedding_model}` : `model ${t.embedding_model ?? 'not reported'}`, icon: icons.vector, href: '#/learning' })}
+      ${kpi({ label: 'Stored in ChromaDB', value: m.available ? m.incidents_count + (m.false_positives_count ?? 0) : '–', sub: m.available ? `knowledge-base records · ${t.embeddings_indexed} indexed in this period` : `ChromaDB unavailable: ${m.error ?? 'no answer'}`, icon: icons.database, href: '#/learning', tone: m.available ? '' : 't-bad' })}
+      ${kpi({ label: 'Knowledge Retrievals', value: t.retrievals, sub: t.retrievals ? `${t.retrievals_with_matches} found similar past incidents (${pct(t.retrievals_with_matches, t.retrievals)})` : 'none in this period', icon: icons.search, href: '#/learning' })}
+    </div>
+    <section class="card" style="margin-bottom:18px"><div class="card-h"><h2>Learning pipeline</h2><span class="small muted">Steps run for each closed incident, in order · counts in this period</span></div>
+      <div class="lpipe">${d.pipeline.map(stageBox)}</div>
+      <h3>Knowledge use and upkeep</h3><div class="lpipe">${d.knowledge.map(stageBox)}</div></section>
+    <div class="grid">
+      <section class="card c8"><div class="card-h"><h2>Activity timeline</h2><span class="small muted">${d.events.length} latest steps${d.tracking_since ? ` · tracked since ${when(d.tracking_since)}` : ''}</span></div>${learningFeed(d.events, labels)}</section>
+      <div class="c4" style="display:grid;gap:18px;align-content:start">
+        <section class="card"><div class="card-h"><h2>Knowledge base</h2>${m.available ? chip('ChromaDB online', 'ok') : chip('Unavailable', 'bad')}</div>
+          ${m.available ? html`<div class="kv">
+            <span>Incident memories</span><b class="num">${m.incidents_count}</b>
+            ${seeded !== null ? html`<span>· from real incidents</span><b class="num">${m.learned_incidents_count}</b><span>· seed examples</span><b class="num">${seeded}</b>` : ''}
+            <span>False-alarm patterns</span><b class="num">${m.false_positives_count}</b>
+            <span>Embedding model</span><b>${m.embedding_model ?? t.embedding_model ?? '–'}</b>
+            <span>Vector size</span><b>${t.embedding_dimensions ? `${t.embedding_dimensions} dimensions` : 'not recorded yet'}</b>
+            <span>Last stored</span><b>${lastStore?.last_ok_at ? ago(lastStore.last_ok_at) : '–'}</b>
+            <span>Average indexing time</span><b>${lastStore?.avg_ms !== null && lastStore?.avg_ms !== undefined ? ms(+lastStore.avg_ms) : '–'}</b></div>` : html`<p class="t-bad small">${m.error ?? 'The orchestrator did not answer.'}</p><p class="small muted" style="margin-top:6px">Closed incidents stay unlearned and are retried until ChromaDB is back.</p>`}</section>
+        <section class="card"><div class="card-h"><h2>How the knowledge is used</h2></div>
+          <div class="meter"><span>Retrievals with a match</span><div class="track"><div class="fill" style="width:${t.retrievals ? t.retrievals_with_matches / t.retrievals * 100 : 0}%"></div></div><b class="num">${pct(t.retrievals_with_matches, t.retrievals)}</b></div>
+          <div class="kv" style="margin-top:12px"><span>Average best similarity</span><b>${t.avg_top_similarity !== null && t.avg_top_similarity !== undefined ? `${Math.round(t.avg_top_similarity * 100)}%` : '–'}</b>
+            <span>Known false-alarm matches</span><b class="num">${t.fp_matches ?? 0}</b><span>Post-mortems written</span><b class="num">${t.postmortems}</b><span>Rule suggestions</span><b class="num">${t.recommendations}</b>
+            <span>Failed steps</span><b class="num ${t.failures ? 't-bad' : ''}">${t.failures}</b></div></section>
+      </div>
+    </div>
+    <div class="grid">
+      <section class="card c6"><div class="card-h"><h2>Daily activity</h2><div class="legend"><span><i style="background:var(--accent)"></i>Stored</span><span><i style="background:#6f8a85"></i>Retrieved</span><span><i style="background:var(--red)"></i>Failed</span></div></div>
+        ${columns(d.days, [['stored', 'Stored in ChromaDB', 'var(--accent)'], ['retrieved', 'Retrievals', '#6f8a85'], ['failed', 'Failed steps', 'var(--red)']])}</section>
+      <section class="card c6"><div class="card-h"><h2>Errors and waiting incidents</h2></div>
+        ${d.failures.length ? html`<ul class="feed" style="max-height:220px">${d.failures.map(f => html`<li><span class="d bad"></span><p><b>${labels[f.stage] ?? words(f.stage)}</b><span class="tag">${ACTOR[f.actor] ?? f.actor}</span><br><span class="muted">${f.detail ?? 'No reason recorded'}</span>${f.incident_id ? html` <a class="small" href="#/incident/${enc(f.incident_id)}">${f.incident_id}</a>` : ''}</p>${time(f.created_at)}</li>`)}</ul>` : empty('No failed steps', 'Nothing has failed in this period.')}
+        <h3>Waiting to be learned (${d.waiting.length})</h3>
+        ${d.waiting.length ? html`<table><tbody>${d.waiting.map(w => html`<tr><td>${sev(w.severity)}</td><td class="grow">${w.rule_description ?? 'Unnamed rule'}<div class="small">${incLink(w.incident_id)}</div></td><td>${w.closed_at ? html`closed ${time(w.closed_at)}` : ''}</td></tr>`)}</tbody></table>` : html`<p class="small muted">Every closed incident has been learned.</p>`}</section>
+    </div>`;
+  },
 };
 
 // ---------- verification
@@ -294,19 +363,20 @@ const analyst = {
 };
 
 // ------------------------------------------------------------ router + refresh
-const NAV = [['#/', 'Dashboard'], ['#/incidents', 'Incident Analysis'], ['#/agents', 'Agent Activity'], ['#/verification', 'Response Verification'], ['#/system', 'System Health'], ['#/analyst', 'Analyst Console']];
+const NAV = [['#/', 'Dashboard', icons.dashboard], ['#/incidents', 'Incident Analysis', icons.incidents], ['#/agents', 'Agent Activity', icons.agents], ['#/learning', 'Learning Agent', icons.learning], ['#/verification', 'Response Verification', icons.verification], ['#/system', 'System Health', icons.system], ['#/analyst', 'Analyst Console', icons.analyst]];
 let view, arg, routeId = 0, last = '', timer, pending = 0;
 
 function route() {
   const [, a = '', b = ''] = location.hash.split('/');
-  [view, arg] = a === 'incidents' ? [b === 'alerts' ? alertsView : incidents] : a === 'incident' ? [detail, decodeURIComponent(b)] : [{ agents, verification, system, analyst }[a] ?? dashboard];
-  routeId++; last = ''; state.filterOpen = false; $('#tip').hidden = true;
+  [view, arg] = a === 'incidents' ? [b === 'alerts' ? alertsView : incidents] : a === 'incident' ? [detail, decodeURIComponent(b)] : [{ agents, learning, verification, system, analyst }[a] ?? dashboard];
+  routeId++; last = ''; state.filterOpen = false; $('#tip').hidden = true; document.body.classList.remove('nav-open');
   main.innerHTML = '<div class="skeleton">Loading…</div>'; window.scrollTo(0, 0);
   drawNav(); refresh();
 }
 function drawNav() {
   const cur = view === detail || view === alertsView ? '#/incidents' : '#/' + (location.hash.split('/')[1] ?? '');
-  $('#nav').innerHTML = html`${NAV.map(([h, t]) => html`<a href="${h}" ${cur === h ? 'aria-current=page' : ''}>${t}${h === '#/analyst' && pending ? html`<span class="count" title="Waiting for a decision">${pending}</span>` : ''}</a>`)}`;
+  $('#nav').innerHTML = html`${NAV.map(([h, t, i]) => html`<a href="${h}" title="${t}" ${cur === h ? 'aria-current=page' : ''}>${i}<span class="label">${t}</span>${h === '#/analyst' && pending ? html`<span class="count" title="Waiting for a decision">${pending}</span>` : ''}</a>`)}`;
+  $('#crumb').textContent = view === detail ? `Incident ${arg}` : view === alertsView ? 'Live Alerts' : (NAV.find(n => n[0] === cur) ?? NAV[0])[1];
 }
 function paint(out) {
   out = String(out);
@@ -408,20 +478,22 @@ document.addEventListener('mousemove', ev => {
 });
 
 // ------------------------------------------------------------ sign in
-function setUser(u) { state.user = u; $('#who').textContent = u; }
+function setUser(u) { state.user = u; $('#who').textContent = u; $('#avatar').textContent = (u || '?').trim().charAt(0); }
 function showLogin() {
-  clearTimeout(timer); routeId++; last = ''; $('#top').hidden = true; $('#offline').hidden = true;
+  clearTimeout(timer); routeId++; last = ''; $('#top').hidden = true; $('#offline').hidden = true; document.body.classList.add('signed-out');
   main.innerHTML = html`<div class="login"><img src="/static/logo.svg" alt=""><h1>PROTEGO</h1><p class="muted">Sign in to the security dashboard</p><form class="card" id="login"><label>User name<input class="field" name="u" autocomplete="username" required></label><label>Password<input class="field" name="p" type="password" autocomplete="current-password" required></label><p class="t-bad" id="login-err" role="alert"></p><button class="btn primary" style="justify-content:center">Sign in</button></form></div>`;
   $('#login').onsubmit = async ev => { ev.preventDefault(); const f = ev.target; try { await api('/login', { username: f.u.value, password: f.p.value }); start(); } catch (e) { $('#login-err').textContent = e.message; } };
 }
 $('#logout').onclick = async () => { await api('/logout', {}); showLogin(); };
+$('#menu').onclick = () => document.body.classList.toggle('nav-open');
+$('#scrim').onclick = () => document.body.classList.remove('nav-open');
 async function start() {
   try {
     const s = await api('/session');
     state.login = s.login_required;
     if (!s.user) return showLogin();
     let name = s.user; if (!s.login_required) { try { name = localStorage.protegoName || name; } catch { /* private mode */ } }
-    setUser(name); $('#logout').hidden = !s.login_required; $('#top').hidden = false;
+    setUser(name); $('#logout').hidden = !s.login_required; $('#top').hidden = false; document.body.classList.remove('signed-out');
     route();
   } catch { main.innerHTML = '<div class="skeleton">Cannot reach the PROTEGO server. Trying again…</div>'; setTimeout(start, 4000); }
 }

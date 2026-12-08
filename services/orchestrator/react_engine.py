@@ -404,6 +404,7 @@ def prepare_incident_node(state: IncidentState) -> IncidentState:
     context = retrieve_context(
         chromadb_query,
         n_results=2,
+        incident_id=incident_id,
     )
 
     similar_incidents = context["similar_incidents"]

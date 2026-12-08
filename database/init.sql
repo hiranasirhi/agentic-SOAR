@@ -301,3 +301,28 @@ CREATE TABLE IF NOT EXISTS notification_events (
 CREATE INDEX IF NOT EXISTS idx_notification_open ON notification_events (id)
     WHERE slack_status IN ('pending', 'sending') OR thehive_status IN ('pending', 'sending');
 CREATE INDEX IF NOT EXISTS idx_notification_incident ON notification_events (incident_id);
+
+-- ------------------------------------------------------------
+-- Learning and knowledge-base activity, one row per real step.
+-- Written by the Learning Agent (shared/learning_log.py) and by the
+-- orchestrator's ChromaDB memory (embedding, indexing, retrieval).
+-- stage:  ingested | features_extracted | rule_tuning | verification_wait |
+--         metrics_recorded | embedding_generated | embedding_indexed |
+--         retrieval | fp_pattern_stored | postmortem_generated |
+--         recommendations | learned | failed
+-- status: ok | failed | skipped
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS learning_events (
+    id BIGSERIAL PRIMARY KEY,
+    incident_id VARCHAR(255),
+    stage VARCHAR(40) NOT NULL,
+    status VARCHAR(10) NOT NULL DEFAULT 'ok',
+    actor VARCHAR(40) NOT NULL DEFAULT 'learning',
+    detail TEXT,
+    duration_ms INTEGER,
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_learning_events_time ON learning_events (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_learning_events_stage ON learning_events (stage, status);
+CREATE INDEX IF NOT EXISTS idx_learning_events_incident ON learning_events (incident_id);
