@@ -326,3 +326,44 @@ CREATE TABLE IF NOT EXISTS learning_events (
 CREATE INDEX IF NOT EXISTS idx_learning_events_time ON learning_events (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_learning_events_stage ON learning_events (stage, status);
 CREATE INDEX IF NOT EXISTS idx_learning_events_incident ON learning_events (incident_id);
+
+-- ------------------------------------------------------------
+-- Registered dashboard accounts (sign-up). Built-in accounts from .env are
+-- not stored here. status: pending -> active | disabled (an admin decides).
+-- role: admin | analyst | viewer. password_hash: scrypt (shared/session.py).
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS dashboard_users (
+    id SERIAL PRIMARY KEY,
+    username VARCHAR(32) UNIQUE NOT NULL,
+    email VARCHAR(254) UNIQUE NOT NULL,
+    display_name VARCHAR(80) NOT NULL,
+    password_hash TEXT NOT NULL,
+    role VARCHAR(10) NOT NULL DEFAULT 'viewer' CHECK (role IN ('admin', 'analyst', 'viewer')),
+    status VARCHAR(10) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'disabled')),
+    requested_note TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    decided_by VARCHAR(32),
+    decided_at TIMESTAMPTZ,
+    last_login_at TIMESTAMPTZ
+);
+
+-- ------------------------------------------------------------
+-- Audit log of people's actions in the dashboard (sign-in, sign-up, account
+-- changes, notes, false alarms, assignment, report downloads). Approval
+-- decisions are also kept in approval_requests.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS audit_log (
+    id BIGSERIAL PRIMARY KEY,
+    actor VARCHAR(64),
+    action VARCHAR(40) NOT NULL,
+    target VARCHAR(255),
+    outcome VARCHAR(10) NOT NULL DEFAULT 'ok',
+    detail TEXT,
+    client_ip VARCHAR(64),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log (created_at DESC);
+
+-- Incident ownership
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS assigned_to VARCHAR(64);
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMP;

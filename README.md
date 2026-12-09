@@ -129,19 +129,30 @@ An action refused by policy, or one that doesn't apply (for example UFW on a Win
 
 ## Dashboard (port 8001)
 
-Open http://localhost:8001. Pages: Dashboard, Incident Analysis, Agent Activity,
-Response Verification, System Health, Analyst Console. Everything shown is read live
-from PostgreSQL, Redis and Kafka, and refreshes every 5 seconds.
+Open http://localhost:8001. The dashboard is a React app (source in
+`services/dashboard_api/frontend`, built bundle in `services/dashboard_api/static/dist`)
+served by the FastAPI `dashboard-api` container, so Docker needs no Node.js.
 
-- **Login:** set `DASHBOARD_ADMIN_PASSWORD` and/or `DASHBOARD_ANALYST_PASSWORD` in `.env`. With both empty there is no login, and nobody can approve or reject.
+- **Public website** (`#/`): what PROTEGO is and how it works. No login needed.
+- **Sign in / Request an account** (`#/signin`, `#/signup`). Sign-up creates a *pending, read-only* account
+  that an administrator activates on the Users page. Set `DASHBOARD_SIGNUP=off` to close sign-up.
+- **Dashboard pages** (sign-in required): Overview, Incidents (queue + live alerts), Approvals,
+  Metrics, Agent Health, Learning Agent, Verification, Self-Healing & System, and for administrators Users and Audit Log.
+  Every page reads live data from PostgreSQL, Redis, Kafka and ChromaDB and refreshes every 10 seconds.
+- **Roles:** administrator (everything), analyst (approve/reject, notes, ownership, false alarms), viewer (read-only).
+  The built-in `admin` and `analyst` users come from `DASHBOARD_ADMIN_PASSWORD` / `DASHBOARD_ANALYST_PASSWORD`;
+  with both empty there is no login, and nobody can approve or reject.
+- **Sessions** are signed with `DASHBOARD_SESSION_SECRET` (set a long random value). Passwords of sign-up accounts are stored as scrypt hashes.
+  Sign-in and sign-up are rate-limited per client and globally; sign-ins, account changes, decisions and report downloads go to `audit_log`.
 - **Other machines:** it only answers on this machine until you set `DASHBOARD_BIND=0.0.0.0`. Set the passwords first.
 - **Scripts:** POST requests to `/api/...` need the header `X-Protego: 1`.
+- **Changing the UI:** `cd services/dashboard_api/frontend && npm install && npm run build`, then rebuild `dashboard-api`.
 
 ## Dashboard API
 
 | Panel | Endpoint |
 |---|---|
-| Incident queue | `GET /api/incidents?status=&min_severity=&limit=&offset=` |
+| Incident queue | `GET /api/incidents?status=&min_severity=&max_severity=&q=&sort=newest\|oldest\|severity&assigned=&limit=&offset=` |
 | Incident detail (plan, results, actions, decision log, verification, post-mortem) | `GET /api/incidents/{id}` |
 | Agent health grid | `GET /api/health/agents` |
 | LLM reasoning log | `GET /api/reasoning` |
@@ -152,6 +163,12 @@ from PostgreSQL, Redis and Kafka, and refreshes every 5 seconds.
 | Metrics | `GET /api/metrics/summary`, `GET /api/metrics/mttd_mttr` |
 | Platform status | `GET /api/status` |
 | DLQ / rule tuning | `GET /api/failed_events`, `GET /api/rule_tuning` |
+| Overview, activity, learning | `GET /api/overview`, `GET /api/activity`, `GET /api/learning`, `GET /api/agents/activity` |
+| Metric trends | `GET /api/metrics/trend?days=` |
+| PDF report | `GET /api/incidents/{id}/report.pdf` |
+| Ownership | `GET /api/assignees`, `POST /api/incidents/{id}/assign` |
+| Accounts | `GET /api/session`, `POST /api/login`, `POST /api/register`, `POST /api/logout`, `GET /api/users`, `POST /api/users/{username}` (admin) |
+| Audit log | `GET /api/audit` (admin) |
 
 ## TheHive and Slack
 

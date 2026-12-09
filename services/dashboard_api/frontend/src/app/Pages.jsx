@@ -1,0 +1,246 @@
+import { useState } from 'react';
+import { api, enc, ago, when, secs, ms, pct, words, AGENT_JOB, ROLE_LABEL } from '../lib/api.js';
+import { usePoll, useApp } from '../lib/hooks.js';
+import { Head, Card, Kpi, HoursSelect, Chip, Sev, Time, Empty, IncLink, TaskChip, StatusChip, ApprovalChip, Feed, PageSkeleton, LoadError } from '../ui/ui.jsx';
+import { Columns, TrendLine, Donut } from '../ui/charts.jsx';
+import { IconBox } from '../ui/icons.jsx';
+import { health, agentState, PipelineFlow, ChecksTable, DecisionCard, DecisionList, workflowText } from './common.jsx';
+
+const Wait = ({ data, error }) => !data && (error ? <LoadError error={error} /> : <PageSkeleton />);
+
+// ------------------------------------------------------------ agents
+export function Agents() {
+  const { hours, setHours } = useApp();
+  const p = usePoll(async () => { const [a, h, r] = await Promise.all([api(`/agents/activity?hours=${hours}`), api('/health/agents'), api('/reasoning?limit=12')]); return { a, h, r }; }, [hours]);
+  if (!p.data) return <Wait {...p} />;
+  const { a, h, r } = p.data;
+  const hb = Object.fromEntries((h.agents ?? []).map(x => [x.agent, x]));
+  return <>
+    <Head title="Agent Health" sub="Each agent's heartbeat, current work, errors and track record"><HoursSelect value={hours} onChange={setHours} /></Head>
+    <div className="grid stagger">{a.agents.map(g => {
+      const beat = hb[g.agent] ?? { agent: g.agent, alive: g.alive };
+      const [st, tone, why] = agentState(beat, a), s = g.states, t = g.running[0];
+      const lastErr = a.tasks.find(x => x.agent === g.agent && x.state === 'failed');
+      return <section key={g.agent} className={`card c4 agent lift st-${tone}`}>
+        <div className="agent-h"><IconBox name={g.agent} /><div style={{ flex: 1 }}><b>{g.agent}</b><span className="muted small">{AGENT_JOB[g.agent] ?? ''}</span></div><Chip tone={tone} title={why}>{st}</Chip></div>
+        <div className="stat"><div><b>{s.completed ?? 0}</b>completed</div><div><b className={s.failed ? 't-bad' : ''}>{s.failed ?? 0}</b>failed</div><div><b>{s.pending ?? 0}</b>pending</div><div><b>{(s.held ?? 0) + (s.skipped ?? 0) + (s.cancelled ?? 0)}</b>not run</div></div>
+        <div className="kv small"><span>Last heartbeat</span><b>{beat.alive ? (beat.heartbeat_age_seconds !== null && beat.heartbeat_age_seconds !== undefined ? `${secs(beat.heartbeat_age_seconds)} ago` : 'current') : 'none'}</b>
+          <span>Current activity</span><b>{t ? <>{words(t.action)} · <IncLink id={t.incident_id} /></> : beat.tasks_in_progress ? `${beat.tasks_in_progress} in progress` : 'idle'}</b>
+          <span>Last task</span><b>{g.last_at ? `${words(g.last_action)}, ${ago(g.last_at)}` : 'none in this period'}</b></div>
+        {lastErr && <p className="small t-bad" title={lastErr.error ?? ''}>Last error {ago(lastErr.at)}: {words(lastErr.error ?? lastErr.action).slice(0, 120)}</p>}
+        {g.agent === 'learning' && <a className="small" href="#/learning">See every learning step, embedding and ChromaDB update ›</a>}
+      </section>;
+    })}</div>
+    <div className="grid"><Card className="c7" title="Task history">{a.tasks.length ? <div className="scroll"><table><thead><tr><th>Agent</th><th>Task</th><th>Incident</th><th>Result</th><th>Time</th></tr></thead><tbody>{a.tasks.slice(0, 40).map(t => <tr key={t.task_id}><td><b>{words(t.agent)}</b></td><td>{words(t.action)}{t.error && <div className="small muted">{words(t.error).slice(0, 110)}</div>}</td><td><IncLink id={t.incident_id} /></td><td><TaskChip s={t.state} /></td><td><Time v={t.at} /></td></tr>)}</tbody></table></div> : <Empty title="No tasks in this period">Pick a longer period or wait for an incident.</Empty>}</Card>
+      <Card className="c5" title="How the orchestrator decided"><DecisionList decisions={r.decisions} /></Card></div>
+  </>;
+}
+
+// ------------------------------------------------------------ learning
+const ACTOR = { memory: 'ChromaDB', orchestrator: 'Orchestrator', learning: 'Learning agent' };
+function StageBox({ s }) {
+  const ok = +s.ok || 0, bad = +s.failed || 0, skip = +s.skipped || 0, total = ok + bad + skip;
+  const tone = !total ? 'idle' : bad && s.last_at && s.last_at !== s.last_ok_at ? 'bad' : 'ok';
+  return <div className={`lstep ${tone}`} data-tip={`${s.label}|${ok} done · ${bad} failed${skip ? ` · ${skip} skipped` : ''}${s.avg_ms !== null && s.avg_ms !== undefined ? `|average ${ms(+s.avg_ms)}` : ''}`}>
+    <b>{s.label}</b><div className="n num">{total ? ok : '–'}</div>
+    <small>{total ? <>{bad > 0 && <span className="t-bad">{bad} failed · </span>}{s.last_at ? ago(s.last_at) : ''}</> : 'not run yet'}</small>
+    <div className="bar-s">{total > 0 && <><i style={{ width: `${ok / total * 100}%`, background: 'var(--accent)' }} /><i style={{ width: `${skip / total * 100}%`, background: 'var(--faint)' }} /><i style={{ width: `${bad / total * 100}%`, background: 'var(--red)' }} /></>}</div></div>;
+}
+export function Learning() {
+  const { hours, setHours } = useApp();
+  const p = usePoll(() => api(`/learning?hours=${hours}`), [hours]);
+  if (!p.data) return <Wait {...p} />;
+  const d = p.data, t = d.totals, m = d.memory ?? {}, labels = Object.fromEntries([...d.pipeline, ...d.knowledge].map(s => [s.stage, s.label]));
+  const seeded = m.available && m.learned_incidents_count !== null && m.learned_incidents_count !== undefined ? m.incidents_count - m.learned_incidents_count : null;
+  const lastStore = d.pipeline.find(s => s.stage === 'embedding_indexed');
+  return <>
+    <Head title="Learning Agent" sub="How PROTEGO turns closed incidents into knowledge it reuses for the next attack"><HoursSelect value={hours} onChange={setHours} /></Head>
+    {!d.tracking_since && <Card className="mb"><p className="muted">No learning step has been recorded yet. Steps are tracked from this version on; counts that come from incidents and ChromaDB are complete.</p></Card>}
+    <div className="grid stagger">
+      <Kpi label="Incidents Learned" value={t.processed} sub={`in this period · ${t.processed_ever} in total · ${t.waiting} waiting`} icon="learning" lead />
+      <Kpi label="Embeddings Generated" value={t.embeddings_generated} sub={t.embedding_dimensions ? `${t.embedding_dimensions}-dimension vectors · ${t.embedding_model}` : `model ${t.embedding_model ?? 'not reported'}`} icon="vector" iconTone="i-timer" />
+      <Kpi label="Stored in ChromaDB" value={m.available ? m.incidents_count + (m.false_positives_count ?? 0) : '–'} sub={m.available ? `knowledge-base records · ${t.embeddings_indexed} indexed in this period` : `ChromaDB unavailable: ${m.error ?? 'no answer'}`} icon="database" iconTone="i-check" tone={m.available ? '' : 't-bad'} />
+      <Kpi label="Knowledge Retrievals" value={t.retrievals} sub={t.retrievals ? `${t.retrievals_with_matches} found similar past incidents (${pct(t.retrievals_with_matches, t.retrievals)})` : 'none in this period'} icon="search" iconTone="i-timer" />
+    </div>
+    <Card className="mb" title="Learning pipeline" extra={<span className="small muted">Steps run for each closed incident, in order · counts in this period</span>}>
+      <div className="lpipe">{d.pipeline.map(s => <StageBox key={s.stage} s={s} />)}</div>
+      <h3>Knowledge use and upkeep</h3><div className="lpipe">{d.knowledge.map(s => <StageBox key={s.stage} s={s} />)}</div></Card>
+    <div className="grid">
+      <Card className="c8" title="Activity timeline" extra={<span className="small muted">{d.events.length} latest steps{d.tracking_since && ` · tracked since ${when(d.tracking_since)}`}</span>}>
+        {d.events.length ? <ul className="feed" style={{ maxHeight: 560 }}>{d.events.map(e => <li key={e.id} className="row-in"><span className={`d ${{ ok: 'ok', failed: 'bad', skipped: 'warn' }[e.status] ?? ''}`} />
+          <p><b>{labels[e.stage] ?? words(e.stage)}</b><span className="tag">{ACTOR[e.actor] ?? e.actor}</span>{e.status === 'failed' && <span className="t-bad"> failed</span>}
+            <br /><span className="muted">{e.detail ?? ''}{e.duration_ms !== null && ` · ${ms(e.duration_ms)}`}</span>
+            {e.stage === 'retrieval' && e.data?.matches?.length > 0 && <><br /><span className="small muted">Matched: {e.data.matches.join(', ')}{e.data.top_similarity !== null && e.data.top_similarity !== undefined && ` (best similarity ${Math.round(e.data.top_similarity * 100)}%)`}</span></>}
+            {e.incident_id && <> <a className="small" href={`#/incident/${enc(e.incident_id)}`}>{e.incident_id}</a></>}</p><Time v={e.created_at} /></li>)}</ul>
+          : <Empty title="No learning activity yet">Each step appears here the moment the learning agent or ChromaDB runs it.</Empty>}</Card>
+      <div className="c4 col-stack">
+        <Card title="Knowledge base" extra={m.available ? <Chip tone="ok">ChromaDB online</Chip> : <Chip tone="bad">Unavailable</Chip>}>
+          {m.available ? <div className="kv">
+            <span>Incident memories</span><b className="num">{m.incidents_count}</b>
+            {seeded !== null && <><span>· from real incidents</span><b className="num">{m.learned_incidents_count}</b><span>· seed examples</span><b className="num">{seeded}</b></>}
+            <span>False-alarm patterns</span><b className="num">{m.false_positives_count}</b>
+            <span>Embedding model</span><b>{m.embedding_model ?? t.embedding_model ?? '–'}</b>
+            <span>Vector size</span><b>{t.embedding_dimensions ? `${t.embedding_dimensions} dimensions` : 'not recorded yet'}</b>
+            <span>Last stored</span><b>{lastStore?.last_ok_at ? ago(lastStore.last_ok_at) : '–'}</b>
+            <span>Average indexing time</span><b>{lastStore?.avg_ms !== null && lastStore?.avg_ms !== undefined ? ms(+lastStore.avg_ms) : '–'}</b></div>
+            : <><p className="t-bad small">{m.error ?? 'The orchestrator did not answer.'}</p><p className="small muted" style={{ marginTop: 6 }}>Closed incidents stay unlearned and are retried until ChromaDB is back.</p></>}</Card>
+        <Card title="How the knowledge is used">
+          <div className="meter"><span>Retrievals with a match</span><div className="track"><div className="fill" style={{ width: `${t.retrievals ? t.retrievals_with_matches / t.retrievals * 100 : 0}%` }} /></div><b className="num">{pct(t.retrievals_with_matches, t.retrievals)}</b></div>
+          <div className="kv" style={{ marginTop: 12 }}><span>Average best similarity</span><b>{t.avg_top_similarity !== null && t.avg_top_similarity !== undefined ? `${Math.round(t.avg_top_similarity * 100)}%` : '–'}</b>
+            <span>Known false-alarm matches</span><b className="num">{t.fp_matches ?? 0}</b><span>Post-mortems written</span><b className="num">{t.postmortems}</b><span>Rule suggestions</span><b className="num">{t.recommendations}</b>
+            <span>Failed steps</span><b className={`num ${t.failures ? 't-bad' : ''}`}>{t.failures}</b></div></Card>
+      </div>
+    </div>
+    <div className="grid">
+      <Card className="c6" title="Daily activity" extra={<div className="legend"><span><i style={{ background: 'var(--accent)' }} />Stored</span><span><i style={{ background: '#6f8a85' }} />Retrieved</span><span><i style={{ background: 'var(--red)' }} />Failed</span></div>}>
+        <Columns series={d.days} keys={[['stored', 'Stored in ChromaDB', 'var(--accent)'], ['retrieved', 'Retrievals', '#6f8a85'], ['failed', 'Failed steps', 'var(--red)']]} /></Card>
+      <Card className="c6" title="Errors and waiting incidents">
+        {d.failures.length ? <ul className="feed" style={{ maxHeight: 220 }}>{d.failures.map(f => <li key={f.id}><span className="d bad" /><p><b>{labels[f.stage] ?? words(f.stage)}</b><span className="tag">{ACTOR[f.actor] ?? f.actor}</span><br /><span className="muted">{f.detail ?? 'No reason recorded'}</span>{f.incident_id && <> <a className="small" href={`#/incident/${enc(f.incident_id)}`}>{f.incident_id}</a></>}</p><Time v={f.created_at} /></li>)}</ul> : <Empty title="No failed steps">Nothing has failed in this period.</Empty>}
+        <h3>Waiting to be learned ({d.waiting.length})</h3>
+        {d.waiting.length ? <table><tbody>{d.waiting.map(w => <tr key={w.incident_id}><td><Sev s={w.severity} /></td><td className="grow">{w.rule_description ?? 'Unnamed rule'}<div className="small"><IncLink id={w.incident_id} /></div></td><td>{w.closed_at && <>closed <Time v={w.closed_at} /></>}</td></tr>)}</tbody></table> : <p className="small muted">Every closed incident has been learned.</p>}</Card>
+    </div>
+  </>;
+}
+
+// ------------------------------------------------------------ verification
+export function Verification() {
+  const p = usePoll(() => api('/verification'), []);
+  if (!p.data) return <Wait {...p} />;
+  const d = p.data, n = f => d.checks.filter(f).length;
+  return <>
+    <Head title="Response Verification" sub="Proof that each response action really took effect, and stayed in effect" />
+    <div className="grid stagger">
+      <Kpi label="In Place" value={n(c => c.last_check_ok === true)} sub={`of ${d.checks.length} changes`} icon="check" lead />
+      <Kpi label="Waiting" value={n(c => c.last_check_ok === null)} sub="for the first check" icon="timer" iconTone="i-timer" />
+      <Kpi label="Re-applied" value={n(c => c.reapply_count > 0)} sub="undone, then fixed automatically" icon="heart" iconTone="i-heart" />
+      <Kpi label="Escalated" value={n(c => c.escalated)} sub="need a person" icon="alert" iconTone="i-alert" tone={n(c => c.escalated) ? 't-bad' : ''} />
+    </div>
+    <Card className="mb" title="Verified changes"><ChecksTable rows={d.checks} /></Card>
+    <Card title="Response and containment actions">{d.actions.length ? <div className="scroll"><table><thead><tr><th>Agent</th><th>Action</th><th>Attack</th><th>Incident</th><th>Result</th><th>Time</th></tr></thead><tbody>{d.actions.map(t => <tr key={t.task_id}><td><b>{t.agent}</b></td><td>{words(t.action)}{t.error && <div className="small muted">{words(t.error).slice(0, 140)}</div>}</td><td className="grow">{t.rule_description ?? '–'}</td><td><IncLink id={t.incident_id} /></td><td><TaskChip s={t.state} /></td><td><Time v={t.at} /></td></tr>)}</tbody></table></div> : <Empty title="No actions yet">Nothing has been changed on any machine.</Empty>}</Card>
+  </>;
+}
+
+// ------------------------------------------------------------ system + self-healing
+const DEP = { ok: ['Connected', 'ok'], configured: ['Set up', 'ok'], degraded: ['Limited', 'warn'], down: ['Not reachable', 'bad'], not_configured: ['Not set up', ''] };
+const HEAL = { container_restarted: 'Restarted the container', restart: 'Restarted the container', restarted: 'Restarted the container' };
+export function System() {
+  const p = usePoll(async () => { const [s, h, f] = await Promise.all([api('/system'), api('/healing/events?limit=50'), api('/failed_events?limit=10')]); return { s, h, f }; }, []);
+  if (!p.data) return <Wait {...p} />;
+  const { s, h, f } = p.data, x = health(s), o = s.orchestrator, hb = s.pipeline?.heartbeat;
+  const svc = [['Orchestrator', o?.status === 'running', o?.status === 'running' ? `${s.active_plans} plans running` : o?.error ?? 'down'], ['Kafka', o?.kafka?.connected, o?.kafka?.connected ? 'messages flowing' : o?.kafka?.last_error ?? 'not connected'], ['Redis', o?.redis === 'connected', o?.redis ?? 'unknown'], ['PostgreSQL', s.postgres?.state === 'ok', s.postgres?.detail],
+    ['AI memory (ChromaDB)', s.memory?.available, s.memory?.available ? `${s.memory.incidents_count} incidents, ${s.memory.false_positives_count} false alarms` : s.memory?.error ?? 'not ready'], ['Watchdog', s.watchdog_alive, s.watchdog_alive ? 'watching every container' : 'no heartbeat'], ['Pipeline test message', hb?.ok, hb ? `${secs(hb.latency_seconds)} round trip` : 'no reading']];
+  const ev = h.events ?? [], recovered = ev.filter(e => e.recovered_at).length;
+  return <>
+    <Head title="System Health" sub="Every part of PROTEGO, its connections, and how it repairs itself"><Chip tone={x.chip}>{x.word}</Chip></Head>
+    <Card className="mb" title="Pipeline"><PipelineFlow s={s} /></Card>
+    <div className="grid"><Card className="c5" title="Core services"><table><tbody>{svc.map(([n, ok, t]) => <tr key={n}><td><b>{n}</b><div className="small muted">{t}</div></td><td style={{ textAlign: 'right' }}><Chip tone={ok ? 'ok' : 'bad'}>{ok ? 'Working' : 'Problem'}</Chip></td></tr>)}{(s.agents ?? []).map(a => <tr key={a.agent}><td><b>{a.agent} agent</b></td><td style={{ textAlign: 'right' }}><Chip tone={a.alive ? 'ok' : 'bad'}>{a.alive ? 'Working' : 'Offline'}</Chip></td></tr>)}</tbody></table></Card>
+      <Card className="c7" title="Outside connections" extra={<span className="small muted">{s.dependencies?.checked_at ? `checked ${ago(s.dependencies.checked_at)}` : 'checking…'}</span>}><table><tbody>{(s.dependencies?.items ?? []).map(d => <tr key={d.name}><td><b>{d.name}</b><div className="small muted">{d.role}</div></td><td className="small muted">{d.detail}{d.ms !== undefined && ` (${d.ms} ms)`}</td><td style={{ textAlign: 'right' }}><Chip tone={(DEP[d.state] ?? ['', ''])[1]}>{(DEP[d.state] ?? [words(d.state)])[0]}</Chip></td></tr>)}</tbody></table></Card></div>
+    <div className="grid"><Card className="c8" title="Self-healing log" extra={<span className="small muted">{ev.length ? `${recovered} of ${ev.length} recovered` : ''}</span>}>
+      {ev.length ? <div className="scroll"><table><thead><tr><th>Component</th><th>What happened</th><th>Recovery action</th><th>Result</th><th>Recovered in</th><th>Time</th></tr></thead><tbody>{ev.map((e, k) => <tr key={e.id ?? k} className="row-in"><td><b>{e.agent_name}</b></td>
+        <td>{e.log_summary ? e.log_summary.slice(0, 140) : `${e.agent_name} stopped${e.docker_exit_code !== null && e.docker_exit_code !== undefined ? ` (exit code ${e.docker_exit_code})` : ''}`}</td>
+        <td>{HEAL[e.event_type] ?? words(e.event_type)}</td><td><Chip tone={e.recovered_at ? 'ok' : 'bad'}>{e.recovered_at ? 'Recovered' : 'Not recovered'}</Chip></td><td>{secs(e.recovery_time_seconds)}</td><td><Time v={e.recovered_at ?? e.created_at} /></td></tr>)}</tbody></table></div> : <Empty title="Nothing needed repair">Restarts and fixes are listed here.</Empty>}</Card>
+      <Card className="c4" title="Messages that could not be processed">{f.events.length ? <table><tbody>{f.events.map((e, k) => <tr key={k}><td>{e.kafka_topic}</td><td><Time v={e.received_at} /></td></tr>)}</tbody></table> : <Empty title="None">Every message was handled.</Empty>}</Card></div>
+  </>;
+}
+
+// ------------------------------------------------------------ analyst (human in the loop)
+export function Analyst() {
+  const { profile, canWrite, ask, toast, authLost, user } = useApp();
+  const [result, setResult] = useState(null);
+  const p = usePoll(() => api('/analyst/queue'), []);
+  if (!p.data) return <Wait {...p} />;
+  const d = p.data;
+  const send = async (path, body, ok) => { try { await api(path, { analyst: user, ...body }); toast(ok); p.reload(); } catch (e) { if (e.status === 401) authLost(); else toast(e.message, true); } };
+  const review = async id => { const r = await ask({ title: 'Add a note', text: 'This also marks the incident as reviewed.', label: 'Note', button: 'Save note', required: true }); if (r) send(`/incidents/${enc(id)}/notes`, { note: r.value }, 'Note saved.'); };
+  const fp = async id => { const r = await ask({ title: 'Mark as a false alarm?', text: 'The AI remembers this pattern and trusts similar alerts less.', label: 'Why is it a false alarm?', button: 'Mark false alarm', required: true }); if (r) send(`/incidents/${enc(id)}/false_positive`, { reason: r.value }, 'Marked as a false alarm.'); };
+  return <>
+    <Head title="Analyst Console" sub="Decide on risky actions, review what the AI did, and teach it"><span className="muted">Signed in as</span> <b>{profile?.display_name ?? user}</b> <Chip tone={profile?.can_approve ? 'ok' : ''}>{ROLE_LABEL[profile?.role] ?? 'Viewer'}</Chip></Head>
+    <div className="card-h"><h2>Waiting for a decision ({d.pending.length})</h2></div>
+    {result && <Card className="mb pop-in"><p><Chip tone={result.status === 'APPROVED' ? 'ok' : 'bad'}>{result.status === 'APPROVED' ? 'Approved' : 'Rejected'}</Chip> <IncLink id={result.incident_id} /> by {result.analyst_id}. {workflowText(result)}</p></Card>}
+    {d.problem && <Card className="mb"><p className="t-bad">Approvals cannot be shown: {d.problem}</p></Card>}
+    {d.pending.length ? d.pending.map(x => <DecisionCard key={x.approval_id} p={x} prefix={<><IncLink id={x.incident_id} /> · </>} onDone={r => { setResult(r); p.reload(); }} />)
+      : <Card className="mb"><Empty title="Nothing to decide">When triage asks for a person, the incident stops here before any machine is changed.</Empty></Card>}
+    <Card className="mb" title={`Needs review (${d.review.length})`} extra={<span className="small muted">Serious or timed out, and no analyst has looked yet</span>}>
+      {d.review.length ? <div className="scroll"><table><thead><tr><th>Severity</th><th>Incident</th><th>Source</th><th>Target</th><th>Status</th><th>Found</th>{canWrite && <th />}</tr></thead><tbody>{d.review.map(i => <tr key={i.incident_id}><td><Sev s={i.severity} /></td><td className="grow">{i.rule_description ?? 'Unnamed rule'}<div className="small"><IncLink id={i.incident_id} /></div></td><td className="mono">{i.source_ip ?? '–'}</td><td>{i.hostname ?? '–'}</td><td><StatusChip s={i.status} /> <ApprovalChip s={i.approval_status} /></td><td><Time v={i.created_at} /></td>
+        {canWrite && <td><div className="controls" style={{ flexWrap: 'nowrap' }}><button className="btn" onClick={() => review(i.incident_id)}>Add note</button><button className="btn" onClick={() => fp(i.incident_id)}>False alarm</button></div></td>}</tr>)}</tbody></table></div> : <Empty title="All reviewed">Nothing is waiting for review.</Empty>}</Card>
+    <div className="grid"><Card className="c6" title="Analyst history"><Feed events={d.history.map(n => ({ kind: 'analyst', at: n.created_at, incident_id: n.incident_id, actor: n.analyst, text: n.note, extra: n.kind }))} none="Decisions and notes are recorded here." /></Card>
+      <Card className="c6" title="Suggestions from the learning agent">{d.recommendations.length ? <ul className="feed">{d.recommendations.map((r, k) => <li key={k}><span className="d run" /><p><b>{r.rule_id}</b> {r.recommendation}</p><Time v={r.created_at} /></li>)}</ul> : <Empty title="No suggestions yet">They appear after incidents are learned.</Empty>}
+        {d.false_positive_patterns.length > 0 && <><h3>Repeated false alarms</h3><table><tbody>{d.false_positive_patterns.map((x, k) => <tr key={k}><td className="mono">{x.source_ip ?? '–'}</td><td>Rule {x.rule_id ?? '–'}</td><td>{x.mitre_technique ?? ''}</td><td>{x.fp_count} times</td></tr>)}</tbody></table></>}</Card></div>
+  </>;
+}
+
+// ------------------------------------------------------------ metrics
+export function Metrics() {
+  const [days, setDays] = useState(30);
+  const p = usePoll(async () => { const [t, m] = await Promise.all([api(`/metrics/trend?days=${days}`), api(`/metrics/summary?days=${days}`)]); return { t, m }; }, [days]);
+  if (!p.data) return <Wait {...p} />;
+  const { t, m } = p.data, fpr = m.false_positive_rate;
+  const outcome = { closed: (t.volume ?? []).reduce((n, x) => n + +x.resolved, 0), open: Math.max(0, (t.volume ?? []).reduce((n, x) => n + +x.opened, 0) - (t.volume ?? []).reduce((n, x) => n + +x.resolved, 0)) };
+  return <>
+    <Head title="Performance Metrics" sub="Mean time to detect, mean time to respond and false-positive rate, measured on every learned incident">
+      <select aria-label="Period" value={days} onChange={e => setDays(+e.target.value)}>{[[7, 'Last 7 days'], [30, 'Last 30 days'], [90, 'Last 90 days'], [365, 'Last year']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></Head>
+    <div className="grid stagger">
+      <Kpi label="MTTD" value={secs(m.avg_mttd_seconds)} sub="mean time from alert to incident" icon="timer" lead />
+      <Kpi label="MTTR" value={secs(m.avg_mttr_seconds)} sub={`mean time to respond · median ${secs(m.median_mttr_seconds)}`} icon="timer" iconTone="i-timer" />
+      <Kpi label="False Positive Rate" value={fpr === null || fpr === undefined ? '–' : `${Math.round(fpr * 1000) / 10}%`} sub={`of ${m.incidents_measured ?? 0} measured incidents`} icon="check" iconTone="i-alert" />
+      <Kpi label="Self-Healing" value={(m.healing || []).reduce((n, x) => n + x.n, 0)} sub="automatic recoveries in this period" icon="heart" iconTone="i-heart" />
+    </div>
+    <div className="grid">
+      <Card className="c4" title="MTTD per day"><TrendLine rows={t.days} field="mttd" fmt={secs} /></Card>
+      <Card className="c4" title="MTTR per day"><TrendLine rows={t.days} field="mttr" fmt={secs} color="var(--amber)" /></Card>
+      <Card className="c4" title="False-positive rate per day"><TrendLine rows={t.days} field="fp_rate" fmt={v => `${Math.round(v * 1000) / 10}%`} color="var(--violet)" /></Card>
+    </div>
+    <div className="grid">
+      <Card className="c8" title="Incidents opened and resolved" extra={<div className="legend"><span><i style={{ background: 'var(--amber)' }} />Opened</span><span><i style={{ background: 'var(--accent)' }} />Resolved</span></div>}>
+        <Columns series={t.volume} keys={[['opened', 'Opened', 'var(--amber)'], ['resolved', 'Resolved', 'var(--accent)']]} none="No incidents in this period" /></Card>
+      <Card className="c4" title="Outcome in this period"><Donut states={outcome} unit="incidents" none="No incidents yet" meta={k => k === 'closed' ? ['Resolved', 'ok', '#2ee6c1'] : ['Still open', 'warn', '#f5a524']} /></Card>
+    </div>
+    <p className="small muted">MTTD and MTTR are written by the learning agent when an incident is learned, so open incidents are not yet included. Days without learned incidents have no point.</p>
+  </>;
+}
+
+// ------------------------------------------------------------ users (admin)
+const STATUS_CHIP = { active: ['Active', 'ok'], pending: ['Waiting for approval', 'warn'], disabled: ['Disabled', 'bad'] };
+export function Users() {
+  const { toast, ask, authLost, user } = useApp();
+  const p = usePoll(() => api('/users'), []);
+  const [busy, setBusy] = useState(null);
+  if (!p.data) return <Wait {...p} />;
+  const change = async (u, body, ok, confirm) => {
+    if (confirm && !(await ask({ ...confirm, label: null }))) return;
+    setBusy(u.username);
+    try { await api(`/users/${enc(u.username)}`, body); toast(ok); p.reload(); }
+    catch (e) { if (e.status === 401) authLost(); else toast(e.message, true); }
+    finally { setBusy(null); }
+  };
+  return <>
+    <Head title="Users and Access" sub="Approve account requests and decide who can approve automated responses">{p.data.pending > 0 && <Chip tone="warn">{p.data.pending} waiting</Chip>}</Head>
+    <Card><div className="scroll"><table><thead><tr><th>Person</th><th>Role</th><th>Status</th><th>Requested</th><th>Last sign-in</th><th /></tr></thead><tbody>{p.data.users.map(u => {
+      const [st, tone] = STATUS_CHIP[u.status] ?? [u.status, ''], me = u.username === user;
+      return <tr key={u.username} className={u.status === 'pending' ? 'hl' : ''}><td className="grow"><b>{u.display_name}</b> <span className="muted small">@{u.username}</span>{u.email && <div className="small muted">{u.email}</div>}{u.requested_note && <div className="small">“{u.requested_note}”</div>}</td>
+        <td>{u.builtin ? <Chip>{ROLE_LABEL[u.role]} · .env</Chip> : <select aria-label={`Role of ${u.username}`} value={u.role} disabled={busy === u.username || me} onChange={e => change(u, { role: e.target.value }, 'Role changed.', e.target.value !== 'viewer' && { title: `Make ${u.username} ${ROLE_LABEL[e.target.value].toLowerCase()}?`, text: e.target.value === 'admin' ? 'Administrators can manage every account and approve responses.' : 'Analysts can approve or reject automated responses on real machines.', button: 'Change role' })}>
+          {Object.entries(ROLE_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>}</td>
+        <td><Chip tone={tone}>{st}</Chip>{u.can_approve && <div className="small muted">can approve</div>}</td><td>{u.created_at ? <Time v={u.created_at} /> : '–'}</td><td>{u.last_login_at ? <Time v={u.last_login_at} /> : <span className="muted">never</span>}</td>
+        <td>{!u.builtin && !me && <div className="controls" style={{ flexWrap: 'nowrap' }}>
+          {u.status !== 'active' && <button className="btn primary" disabled={busy === u.username} onClick={() => change(u, { status: 'active' }, `${u.username} can now sign in.`)}>{u.status === 'pending' ? 'Approve' : 'Enable'}</button>}
+          {u.status !== 'disabled' && <button className="btn danger" disabled={busy === u.username} onClick={() => change(u, { status: 'disabled' }, `${u.username} can no longer sign in.`, { title: `${u.status === 'pending' ? 'Decline' : 'Disable'} ${u.username}?`, text: 'They will not be able to sign in. You can enable the account later.', button: u.status === 'pending' ? 'Decline' : 'Disable', tone: 'danger' })}>{u.status === 'pending' ? 'Decline' : 'Disable'}</button>}</div>}</td></tr>;
+    })}</tbody></table></div></Card>
+    <p className="small muted" style={{ marginTop: 12 }}>Built-in accounts come from DASHBOARD_ADMIN_PASSWORD and DASHBOARD_ANALYST_PASSWORD in .env. New sign-ups start as viewers and cannot sign in until approved here.</p>
+  </>;
+}
+
+// ------------------------------------------------------------ audit (admin)
+const OUTCOME = { ok: 'ok', denied: 'bad', failed: 'bad', error: 'bad' };
+export function Audit() {
+  const [action, setAction] = useState('');
+  const p = usePoll(() => api(`/audit?limit=300&action=${enc(action)}`), [action]);
+  if (!p.data) return <Wait {...p} />;
+  const actions = [...new Set(p.data.events.map(e => e.action))].sort();
+  return <>
+    <Head title="Audit Log" sub="Sign-ins, account changes, decisions and downloads. Passwords and tokens are never recorded.">
+      <select aria-label="Action" value={action} onChange={e => setAction(e.target.value)}><option value="">All actions</option>{[...new Set([...actions, action].filter(Boolean))].map(a => <option key={a} value={a}>{words(a)}</option>)}</select></Head>
+    <Card>{p.data.events.length ? <div className="scroll"><table><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Result</th><th>Detail</th><th>From</th></tr></thead><tbody>{p.data.events.map(e => <tr key={e.id}><td title={when(e.created_at)}><Time v={e.created_at} /></td><td><b>{e.actor ?? '–'}</b></td><td>{words(e.action)}</td>
+      <td className="mono small">{/^INC/i.test(e.target ?? '') ? <IncLink id={e.target} /> : e.target ?? ''}</td><td><Chip tone={OUTCOME[e.outcome] ?? ''}>{e.outcome}</Chip></td><td className="small muted grow">{e.detail ?? ''}</td><td className="mono small">{e.client_ip ?? ''}</td></tr>)}</tbody></table></div>
+      : <Empty title="No audit events yet">Events appear as people sign in and act.</Empty>}</Card>
+  </>;
+}
