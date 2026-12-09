@@ -296,7 +296,7 @@ def signed_in(request: Request) -> str:
 
 
 def approver(user: str = Depends(signed_in)) -> str:
-    if user not in session.APPROVERS:
+    if not session.is_approver(user):
         raise HTTPException(403, "You are not allowed to decide on response actions.")
     return user
 

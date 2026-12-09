@@ -4,42 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
+<meta name="description" content="PROTEGO: agentic security operations with AI investigation, automated response, continuous learning and human approval.">
 <title>PROTEGO</title>
 <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/site.css">
 </head>
-<body class="signed-out">
-<div class="app">
-  <aside class="side" id="side" aria-label="Sidebar">
-    <a class="brand" href="#/"><img src="/static/logo.svg" alt=""><span>PROTEGO<small>Agentic SOAR</small></span></a>
-    <div class="side-label">Menu</div>
-    <nav id="nav" aria-label="Main"></nav>
-    <div class="side-foot">
-      <span class="avatar" id="avatar" aria-hidden="true"></span>
-      <span class="who-text"><small>Signed in as</small><b id="who"></b></span>
-      <button id="logout" class="link" title="Sign out" hidden>Sign out</button>
-    </div>
-  </aside>
-  <div class="scrim" id="scrim"></div>
-  <div class="shell">
-    <header class="top" id="top" hidden>
-      <button class="icon-btn" id="menu" aria-label="Open menu" aria-controls="side"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
-      <div class="crumb"><span>PROTEGO</span><span aria-hidden="true">/</span><b id="crumb"></b></div>
-      <div class="top-right">
-        <span class="live" title="Every page reloads its data every 5 seconds">Live</span>
-        <form id="search" role="search">
-          <input name="q" type="search" placeholder="Search incidents" aria-label="Search incidents" autocomplete="off">
-          <button class="icon-btn blue" aria-label="Search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg></button>
-        </form>
-      </div>
-    </header>
-    <div id="offline" class="offline" role="status" hidden></div>
-    <main id="main" tabindex="-1"></main>
-  </div>
-</div>
-<div id="tip" class="tip" hidden></div>
-<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-<dialog id="dialog"></dialog>
-<script type="module" src="/static/app.js"></script>
+<body>
+<div id="root"></div>
+<noscript><p style="padding:40px;text-align:center">PROTEGO needs JavaScript to run.</p></noscript>
+<script type="module" src="/static/dist/app.js"></script>
 </body>
 </html>

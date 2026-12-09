@@ -88,6 +88,10 @@ def activity(query, limit: int):
             UNION ALL
             SELECT CASE WHEN last_check_ok THEN 'verify_ok' ELSE 'verify_fail' END, verified_at, incident_id,
                    check_type, target, last_check_reason FROM expected_state WHERE verified_at IS NOT NULL
+            UNION ALL
+            SELECT CASE WHEN status = 'failed' THEN 'learn_fail' ELSE 'learn_ok' END, created_at::timestamp,
+                   incident_id, actor, stage, detail FROM learning_events
+              WHERE stage IN ('embedding_indexed', 'retrieval', 'learned', 'fp_pattern_stored', 'failed')
         ) e WHERE at IS NOT NULL ORDER BY at DESC LIMIT %s
     """, (max(1, min(limit, 300)),))
 
@@ -96,18 +100,27 @@ def overview(query, redis_client, hours: int):
     start, now = since(hours), datetime.utcnow()
     k = query("""
         SELECT COUNT(*) FILTER (WHERE status NOT IN ('closed', 'learned')) AS active,
-               COUNT(*) FILTER (WHERE severity >= 9 AND status NOT IN ('closed', 'learned')) AS critical
+               COUNT(*) FILTER (WHERE severity >= 9 AND status NOT IN ('closed', 'learned')) AS critical,
+               COUNT(*) FILTER (WHERE severity >= 7 AND severity < 9 AND status NOT IN ('closed', 'learned')) AS high,
+               COUNT(*) FILTER (WHERE status NOT IN ('closed', 'learned') AND assigned_to IS NULL) AS unassigned
         FROM incidents
     """, one=True)
-    rows = query("SELECT created_at, severity FROM incidents WHERE created_at >= %s", (start,))
+    rows = query("SELECT created_at, closed_at, severity, status, false_positive FROM incidents "
+                 "WHERE created_at >= %s OR closed_at >= %s", (start, start))
+    resolved_rows = [r for r in rows if r["closed_at"] and r["closed_at"] >= start]
+    rows = [r for r in rows if r["created_at"] >= start]
     if hours <= 0:
         start = min((r["created_at"] for r in rows), default=now - timedelta(days=1))
     span = max((now - start).total_seconds(), 3600)
     sizes = (300, 900, 3600, 10800, 21600, 86400, 604800, 2592000)
     size = next((s for s in sizes if span / s <= 32), sizes[-1])
     first, last = (int((t - EPOCH).total_seconds() // size) for t in (start, now))
-    series = [{"t": (EPOCH + timedelta(seconds=b * size)).isoformat(), "low": 0, "medium": 0, "critical": 0}
-              for b in range(first, last + 1)]
+    series = [{"t": (EPOCH + timedelta(seconds=b * size)).isoformat(), "low": 0, "medium": 0, "critical": 0,
+               "resolved": 0} for b in range(first, last + 1)]
+    for r in resolved_rows:
+        i = int((r["closed_at"] - EPOCH).total_seconds() // size) - first
+        if 0 <= i < len(series):
+            series[i]["resolved"] += 1
     for r in rows:
         i = int((r["created_at"] - EPOCH).total_seconds() // size) - first
         sev = r["severity"] or 0
@@ -125,6 +138,11 @@ def overview(query, redis_client, hours: int):
         "pending_approvals": redis_client.scard("approvals:pending"),
         "total_incidents": len(rows),
         "critical_total": sum(1 for r in rows if (r["severity"] or 0) >= 9),
+        "high_active": k["high"], "unassigned_active": k["unassigned"],
+        "resolved_total": len(resolved_rows),
+        "false_positive_total": sum(1 for r in rows if r["false_positive"]),
+        "status_counts": count_states([{"state": r["status"] or "open"} for r in rows]),
+        "topology": topology(query, start),
         "severity_series": series,
         "task_states": count_states(task_outcomes(query, redis_client, start)),
         "top_sources": top("source_ip"), "top_hosts": top("hostname"),
@@ -134,6 +152,19 @@ def overview(query, redis_client, hours: int):
             GROUP BY 1 ORDER BY 3 DESC, 1 LIMIT 6""", (start,)),
         "activity": activity(query, 14),
     }
+
+
+def topology(query, start, limit: int = 40):
+    """Attacker IP -> targeted host -> ATT&CK technique, from stored incidents only.
+    Each link carries how many incidents it stands for and their highest severity."""
+    links = query("""
+        SELECT source_ip AS src, COALESCE(hostname, destination_ip) AS host, mitre_technique AS tech,
+               MAX(mitre_tactic) AS tactic, COUNT(*) AS n, MAX(severity) AS sev,
+               BOOL_OR(status NOT IN ('closed', 'learned')) AS active
+        FROM incidents
+        WHERE created_at >= %s AND source_ip IS NOT NULL AND COALESCE(hostname, destination_ip) IS NOT NULL
+        GROUP BY 1, 2, 3 ORDER BY MAX(created_at) DESC LIMIT %s""", (start, limit))
+    return {"links": links}
 
 
 def agents(query, redis_client, health, hours: int, limit: int):

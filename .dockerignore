@@ -15,3 +15,4 @@ tools/evaluation/results/
 *.tar.gz
 *.log
 *.pdf
+**/node_modules/

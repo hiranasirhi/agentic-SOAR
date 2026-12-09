@@ -36,15 +36,16 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 sys.path.insert(0, "/app")
 
 from shared import settings
 from shared.notifications import emit
-from shared.constants import ALL_AGENTS, APPROVAL_GATED_AGENTS, REDIS_AGENT_HEARTBEAT
+from shared.constants import AGENT_HEARTBEAT_TTL, ALL_AGENTS, APPROVAL_GATED_AGENTS, REDIS_AGENT_HEARTBEAT
 
 import auth
+from shared import session as shared_session
 import gui
 import live
 import report
@@ -80,8 +81,28 @@ class Note(BaseModel):
 
 
 class Login(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=64)
+    password: str = Field(max_length=256)
+
+
+class Register(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(max_length=64)
+    email: str = Field(max_length=254)
+    display_name: str = Field(max_length=120)
+    password: str = Field(max_length=256)
+    note: str = Field(default="", max_length=500)
+
+
+class AccountChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Optional[str] = None
+    status: Optional[str] = None
+
+
+class Assign(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    assignee: Optional[str] = Field(default=None, max_length=64)
 
 
 class FalsePositive(BaseModel):
@@ -159,6 +180,8 @@ def get_agent_health():
             "agent": agent,
             "alive": alive,
             "ttl_remaining_seconds": ttl if alive else None,
+            # the key is re-set every heartbeat with a fixed TTL, so its age is TTL - remaining
+            "heartbeat_age_seconds": max(0, AGENT_HEARTBEAT_TTL - ttl) if alive else None,
             "tasks_in_progress": redis_client.llen(f"agent:{agent}:in_progress"),
         })
     return {"agents": results, "checked_at": datetime.utcnow().isoformat()}
@@ -184,9 +207,14 @@ def platform_status():
 # incidents
 # ============================================================
 
+ORDERS = {"newest": "i.created_at DESC", "oldest": "i.created_at ASC",
+          "severity": "i.severity DESC NULLS LAST, i.created_at DESC"}
+
+
 @app.get("/api/incidents")
 def list_incidents(status: Optional[str] = None, min_severity: int = 0, max_severity: int = 10,
-                   hours: int = 0, q: str = "", limit: int = 50, offset: int = 0):
+                   hours: int = 0, q: str = "", limit: int = 50, offset: int = 0,
+                   sort: str = "newest", assigned: str = ""):
     where, params = ["COALESCE(i.severity, 0) BETWEEN %s AND %s"], [min_severity, max_severity]
     if status == "active":
         where.append("i.status NOT IN ('closed', 'learned')")
@@ -196,6 +224,11 @@ def list_incidents(status: Optional[str] = None, min_severity: int = 0, max_seve
     if hours > 0:
         where.append("i.created_at >= %s")
         params.append(gui.since(hours))
+    if assigned == "none":
+        where.append("i.assigned_to IS NULL")
+    elif assigned:
+        where.append("i.assigned_to = %s")
+        params.append(assigned)
     if q.strip():
         cols = ("incident_id", "source_ip", "destination_ip", "hostname", "username",
                 "mitre_technique", "mitre_tactic", "rule_id", "rule_description")
@@ -206,11 +239,11 @@ def list_incidents(status: Optional[str] = None, min_severity: int = 0, max_seve
                i.mitre_technique, i.mitre_tactic, i.severity, i.asset_criticality,
                i.rule_id, i.rule_description, i.event_source, i.status, i.false_positive,
                i.approval_required, i.approval_status, i.created_at, i.detected_at,
-               i.closed_at, i.learned_at, m.mttd_seconds, m.mttr_seconds
+               i.closed_at, i.learned_at, i.assigned_to, i.assigned_at, m.mttd_seconds, m.mttr_seconds
         FROM incidents i
         LEFT JOIN metrics m ON m.incident_id = i.incident_id
         WHERE {' AND '.join(where)}
-        ORDER BY i.created_at DESC
+        ORDER BY {ORDERS.get(sort, ORDERS["newest"])}
         LIMIT %s OFFSET %s
     """, (*params, max(1, min(limit, 500)), max(0, offset)))
     total = query(f"SELECT COUNT(*) AS n FROM incidents i WHERE {' AND '.join(where)}",
@@ -320,6 +353,7 @@ def incident_report(incident_id: str, request: Request):
     except Exception as e:
         print(f"[report] PDF for {incident_id} failed: {type(e).__name__}: {e}")
         raise HTTPException(status_code=500, detail="The PDF report could not be generated.")
+    auth.audit(auth.current_user(request), "report_download", incident_id, ip=auth.client_ip(request))
     name = "".join(c if c.isalnum() or c in "-_" else "_" for c in incident_id)
     return Response(pdf, media_type="application/pdf", headers={
         "Content-Disposition": f'attachment; filename="PROTEGO-{name}.pdf"', "Cache-Control": "no-store"})
@@ -341,7 +375,9 @@ def add_note(incident_id: str, body: Note, request: Request):
         raise HTTPException(status_code=404, detail="incident not found")
     if not body.note.strip():
         raise HTTPException(status_code=422, detail="The note is empty.")
-    _audit(incident_id, _analyst(request, body.analyst), "note", body.note.strip())
+    who = _analyst(request, body.analyst)
+    _audit(incident_id, who, "note", body.note.strip())
+    auth.audit(who, "note_added", incident_id, ip=auth.client_ip(request))
     return {"ok": True}
 
 
@@ -363,6 +399,7 @@ def mark_false_positive(incident_id: str, request: Request, body: Optional[False
         "reason": body.reason or f"marked by {analyst}",
     })
     _audit(incident_id, analyst, "false_positive", body.reason)
+    auth.audit(analyst, "false_positive", incident_id, detail=body.reason, ip=auth.client_ip(request))
     emit(f"fp:{incident_id}", "false_positive", "Marked as a false alarm by an analyst",
          [("Analyst", analyst), ("Reason", body.reason)], incident_id=incident_id, slack=False)
     return {"incident_id": incident_id, "false_positive": True, "memory": memory}
@@ -471,22 +508,136 @@ def metrics_summary(days: int = 7):
 # GUI: session, overview, agents, verification, live data
 # ============================================================
 
+def _profile(user):
+    if not user:
+        return None
+    row = query("SELECT display_name, email FROM dashboard_users WHERE username = %s", (user,), one=True) or {}
+    return {"name": user, "display_name": row.get("display_name") or user.capitalize(),
+            "role": auth.current_role_of(user), "can_approve": shared_session.is_approver(user) if auth.ENABLED else True,
+            "builtin": user in auth.USERS or not auth.ENABLED}
+
+
 @app.get("/api/session")
 def session(request: Request):
-    return {"login_required": auth.ENABLED, "user": auth.current_user(request)}
+    user = auth.current_user(request)
+    return {"login_required": auth.ENABLED, "user": user, "profile": _profile(user),
+            "signup": shared_session.signup_mode() if auth.ENABLED else "off"}
 
 
 @app.post("/api/login")
-def login(body: Login, response: Response):
-    response.set_cookie(auth.COOKIE, auth.login(body.username.strip(), body.password), httponly=True,
-                        samesite="strict", max_age=auth.SESSION_SECONDS)
-    return {"user": body.username.strip()}
+def login(body: Login, request: Request, response: Response):
+    if not auth.ENABLED:
+        raise HTTPException(status_code=409, detail="Sign-in is not set up on this server; the dashboard is open.")
+    token, user = auth.login(body.username, body.password, auth.client_ip(request))
+    response.set_cookie(auth.COOKIE, token, httponly=True, samesite="strict", max_age=auth.SESSION_SECONDS)
+    return {"user": user, "profile": _profile(user)}
+
+
+@app.post("/api/register", status_code=201)
+def register(body: Register, request: Request):
+    if not auth.ENABLED:
+        raise HTTPException(status_code=409, detail="Sign-up needs sign-in to be set up first (DASHBOARD_ADMIN_PASSWORD).")
+    return auth.register(body.username, body.email, body.display_name, body.password, body.note,
+                         auth.client_ip(request))
 
 
 @app.post("/api/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response):
+    user = auth.current_user(request)
+    if user and auth.ENABLED:
+        auth.audit(user, "sign_out", ip=auth.client_ip(request))
     response.delete_cookie(auth.COOKIE)
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- accounts (admin)
+@app.get("/api/users")
+def list_users():
+    builtin = [{"username": u, "display_name": u.capitalize(), "role": auth.session.BUILTIN_ROLES.get(u, "viewer"),
+                "status": "active", "builtin": True, "can_approve": u in shared_session.APPROVERS} for u in auth.USERS]
+    rows = query("""SELECT username, email, display_name, role, status, requested_note, created_at,
+                           decided_by, decided_at, last_login_at FROM dashboard_users
+                    ORDER BY (status = 'pending') DESC, created_at DESC""")
+    for r in rows:
+        r.update(builtin=False, can_approve=r["status"] == "active" and r["role"] in ("admin", "analyst"))
+    return {"users": builtin + rows, "pending": sum(1 for r in rows if r["status"] == "pending")}
+
+
+@app.post("/api/users/{username}")
+def change_user(username: str, body: AccountChange, request: Request):
+    me = auth.current_user(request)
+    if username in auth.USERS:
+        raise HTTPException(status_code=409, detail="Built-in accounts are managed in .env, not here.")
+    row = query("SELECT username, role, status FROM dashboard_users WHERE username = %s", (username,), one=True)
+    if not row:
+        raise HTTPException(status_code=404, detail="No such account.")
+    if body.role is not None and body.role not in shared_session.ROLES:
+        raise HTTPException(status_code=422, detail="Role must be admin, analyst or viewer.")
+    if body.status is not None and body.status not in ("active", "disabled"):
+        raise HTTPException(status_code=422, detail="Status must be active or disabled.")
+    if username == me and (body.status == "disabled" or (body.role and body.role != "admin")):
+        raise HTTPException(status_code=409, detail="You cannot remove your own administrator access.")
+    role, status = body.role or row["role"], body.status or row["status"]
+    query("""UPDATE dashboard_users SET role = %s, status = %s, decided_by = %s, decided_at = NOW()
+             WHERE username = %s""", (role, status, me, username))
+    shared_session.forget(username)
+    auth.audit(me, "account_changed", username,
+               detail=f"role {row['role']} -> {role}, status {row['status']} -> {status}", ip=auth.client_ip(request))
+    return {"username": username, "role": role, "status": status}
+
+
+@app.get("/api/audit")
+def audit_log(limit: int = 200, action: str = ""):
+    return {"events": query("""SELECT id, actor, action, target, outcome, detail, client_ip, created_at
+                               FROM audit_log WHERE (%s = '' OR action = %s)
+                               ORDER BY id DESC LIMIT %s""", (action, action, max(1, min(limit, 1000))))}
+
+
+# ---------------------------------------------------------------- ownership
+@app.get("/api/assignees")
+def assignees():
+    """People who can own an incident: anyone allowed to act on it."""
+    rows = [{"username": u, "display_name": u.capitalize()} for u in auth.USERS
+            if auth.session.BUILTIN_ROLES.get(u) in ("admin", "analyst")]
+    rows += query("""SELECT username, display_name FROM dashboard_users
+                     WHERE status = 'active' AND role IN ('admin', 'analyst') ORDER BY display_name""")
+    return {"assignees": rows}
+
+
+@app.post("/api/incidents/{incident_id}/assign")
+def assign(incident_id: str, body: Assign, request: Request):
+    me = auth.current_user(request)
+    if not query("SELECT 1 AS x FROM incidents WHERE incident_id = %s", (incident_id,), one=True):
+        raise HTTPException(status_code=404, detail="incident not found")
+    who = (body.assignee or "").strip() or None
+    if who and who not in {a["username"] for a in assignees()["assignees"]}:
+        raise HTTPException(status_code=422, detail="That person cannot own incidents.")
+    query("UPDATE incidents SET assigned_to = %s, assigned_at = CASE WHEN %s IS NULL THEN NULL ELSE NOW() END "
+          "WHERE incident_id = %s", (who, who, incident_id))
+    _audit(incident_id, me, "assigned", f"assigned to {who}" if who else "unassigned")
+    auth.audit(me, "incident_assigned", incident_id, detail=who or "unassigned", ip=auth.client_ip(request))
+    return {"incident_id": incident_id, "assigned_to": who}
+
+
+# ---------------------------------------------------------------- metric trends
+@app.get("/api/metrics/trend")
+def metrics_trend(days: int = 30):
+    """Daily MTTD / MTTR / false-alarm rate from the metrics table (written when
+    incidents are learned), plus incidents opened and resolved per day."""
+    since = datetime.utcnow() - timedelta(days=max(1, min(days, 3650)))
+    return {
+        "days": query("""
+            SELECT date_trunc('day', recorded_at) AS t, COUNT(*) AS measured,
+                   AVG(mttd_seconds) AS mttd, AVG(mttr_seconds) AS mttr,
+                   AVG(CASE WHEN false_positive THEN 1.0 ELSE 0.0 END) AS fp_rate
+            FROM metrics WHERE recorded_at >= %s GROUP BY 1 ORDER BY 1""", (since,)),
+        "volume": query("""
+            SELECT d AS t,
+                   (SELECT COUNT(*) FROM incidents WHERE date_trunc('day', created_at) = d) AS opened,
+                   (SELECT COUNT(*) FROM incidents WHERE date_trunc('day', closed_at) = d) AS resolved
+            FROM generate_series(date_trunc('day', %s::timestamp), date_trunc('day', NOW()::timestamp), '1 day') d
+            ORDER BY d""", (since,)),
+    }
 
 
 @app.get("/api/overview")

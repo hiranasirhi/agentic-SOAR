@@ -39,3 +39,5 @@ redis-data/
 Thumbs.db
 .idea/
 .vscode/
+# dashboard frontend build tooling (the built bundle in static/dist is committed)
+services/dashboard_api/frontend/node_modules/
