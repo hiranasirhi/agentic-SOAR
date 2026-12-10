@@ -41,3 +41,21 @@ Thumbs.db
 .vscode/
 # dashboard frontend build tooling (the built bundle in static/dist is committed)
 services/dashboard_api/frontend/node_modules/
+
+# TLS material (only the README in deploy/certs is tracked)
+deploy/certs/*
+!deploy/certs/README.txt
+*.crt
+*.p12
+*.pfx
+
+# backups and database dumps
+backups/
+*.dump
+*.ndjson.gz
+*.sql.gz
+
+# local evaluation output
+security/prompt_injection/results/
+.pytest_cache/
+coverage/

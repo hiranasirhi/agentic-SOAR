@@ -40,6 +40,7 @@ from dotenv import load_dotenv
 
 from agents.base_agent import BaseAgent
 from shared import settings
+from shared.action_policy import account_policy, process_policy
 from shared.constants import AGENT_RESPONSE
 from shared.lab import block_policy, find_vm, load_inventory, ssh_exec
 from shared.response_plan import task_parameters
@@ -177,6 +178,9 @@ class ResponseAgent(BaseAgent):
     def disable_account(self, username: str, ti_confidence, victim: dict) -> dict:
         if not username:
             return _skipped("disable_account", "incident has no username")
+        allowed, reason = account_policy(username)
+        if not allowed:
+            return _skipped("disable_account", reason, username=str(username)[:64], escalate=True)
         if ti_confidence is None:
             return _skipped("disable_account",
                             "TI confidence is NULL - hard rule: escalate to a human instead",
@@ -249,15 +253,14 @@ class ResponseAgent(BaseAgent):
     # ============================================================
 
     def kill_process(self, victim: dict, process: dict) -> dict:
-        pid = str(process.get("pid") or "").strip()
-        name = str(process.get("process_name") or "").strip()
         if not victim:
             return _skipped("kill_process", "victim host could not be determined")
-        if not pid and not name:
-            return _skipped("kill_process", "no process information in the alert",
-                            target_vm=victim.get("name"))
-        if pid and not pid.isdigit():
-            pid = ""
+        # Process names come from alert fields: validated before any shell or
+        # cmd.exe sees them, and system/security processes are never killed.
+        allowed, reason, clean = process_policy(process or {})
+        if not allowed:
+            return _skipped("kill_process", reason, target_vm=victim.get("name"))
+        pid, name = clean.get("pid") or "", clean.get("process_name") or ""
 
         windows = victim.get("os") == "windows"
         if windows:

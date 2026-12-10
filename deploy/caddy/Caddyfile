@@ -1,0 +1,50 @@
+# PROTEGO TLS reverse proxy (Caddy 2). Configured only through .env:
+#
+#   PROTEGO_HOSTNAME  name (or IP) users type: localhost, protego.example.org,
+#                     protego.tailnet-name.ts.net, 100.x.y.z ...
+#   CADDY_TLS         how the certificate is obtained:
+#                       internal                     Caddy's private CA (default; lab / LAN / Tailscale IP)
+#                       you@example.org              Let's Encrypt (public DNS name, ports 80+443 reachable)
+#                       /certs/cert.pem /certs/key.pem   your own files, mounted read-only from ./deploy/certs
+#   HSTS_MAX_AGE      0 (default) or e.g. 31536000 once the certificate is trusted by every browser
+#
+# HTTP on port 80 is redirected to HTTPS automatically. This is the only way in
+# from other machines: dashboard-api itself is published on 127.0.0.1:8001 only
+# (DASHBOARD_BIND) for local scripts; never set DASHBOARD_BIND=0.0.0.0 with the proxy.
+{
+	admin off
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$PROTEGO_HOSTNAME:localhost} {
+	tls {$CADDY_TLS:internal}
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age={$HSTS_MAX_AGE:0}; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		-Server
+	}
+
+	# The dashboard sets its own Content-Security-Policy and frame protection.
+	reverse_proxy dashboard-api:8001 {
+		header_up X-Forwarded-Proto https
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 120s
+		}
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}
+
+# Health check for Docker only (not published).
+:8081 {
+	respond /healthz "ok" 200
+}

@@ -9,6 +9,7 @@ from typing import Dict, Any
 from langchain_ollama import OllamaLLM
 from agents import notification_delivery
 from shared import settings, slack_client
+from shared import untrusted
 from shared import thehive_client as hive
 from shared.approvals import run
 from dotenv import load_dotenv
@@ -205,11 +206,12 @@ agentic SOAR platform.
 
 Write a concise and factual technical incident report.
 
+{untrusted.SYSTEM_RULES}
 Incident:
-{json.dumps(incident, indent=2, default=str)}
+{untrusted.fence(incident, "incident")}
 
 Agent Results:
-{json.dumps(all_results, indent=2, default=str)}
+{untrusted.fence(all_results, "agent_results")}
 
 Include:
 

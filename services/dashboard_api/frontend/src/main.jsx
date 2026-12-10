@@ -9,9 +9,11 @@ import Overview from './app/Overview.jsx';
 import Incidents, { Alerts } from './app/Incidents.jsx';
 import Detail from './app/Detail.jsx';
 import { Agents, Learning, Verification, System, Analyst, Metrics, Users, Audit } from './app/Pages.jsx';
+import Account from './app/Account.jsx';
 import { Card, Empty } from './ui/ui.jsx';
+import { Logo } from './ui/Logo.jsx';
 
-const PAGES = { dashboard: Overview, agents: Agents, learning: Learning, verification: Verification, system: System, analyst: Analyst, metrics: Metrics, users: Users, audit: Audit };
+const PAGES = { account: Account, dashboard: Overview, agents: Agents, learning: Learning, verification: Verification, system: System, analyst: Analyst, metrics: Metrics, users: Users, audit: Audit };
 const ADMIN = new Set(['users', 'audit']);
 const PUBLIC = new Set(['', 'signin', 'signup', 'login', 'register']);
 
@@ -53,7 +55,7 @@ function AskDialog({ req, close }) {
   </dialog>;
 }
 
-function App() {
+export function App() {
   const route = useRoute();
   const [session, setSession] = useState(null), [down, setDown] = useState(false);
   const [toasts, setToasts] = useState([]), [dialog, setDialog] = useState(null);
@@ -68,8 +70,18 @@ function App() {
   }, []);
   const ask = useCallback(req => new Promise(done => setDialog({ req, done })), []);
   const authLost = useCallback(() => { setSession(s => ({ ...s, user: null, profile: null })); toast('Your session has ended. Please sign in again.', true); }, [toast]);
-  const signOut = useCallback(async () => { try { await api('/logout', {}); } catch { /* signing out anyway */ } setSession(s => ({ ...s, user: null, profile: null })); go('#/'); }, []);
-  const onSignedIn = useCallback((r, next) => { setSession(s => ({ ...s, user: r.user, profile: r.profile })); go(next && next.startsWith('#/') && !next.startsWith('#/sign') ? next : '#/dashboard'); }, []);
+  const signOut = useCallback(async () => {
+    let r = {};
+    try { r = await api('/logout', {}); } catch { /* signing out anyway */ }
+    setSession(s => ({ ...s, user: null, profile: null }));
+    // SSO: also end the identity provider's session, which returns to the website
+    if (r.logout_url) location.assign(r.logout_url); else go('#/');
+  }, []);
+  const onSignedIn = useCallback((r, next) => {
+    setSession(s => ({ ...s, user: r.user, profile: r.profile }));
+    if (r.profile?.mfa_setup_required) return go('#/account');
+    go(next && next.startsWith('#/') && !next.startsWith('#/sign') ? next : '#/dashboard');
+  }, []);
 
   const profile = session?.profile, user = session?.user;
   const ctx = useMemo(() => ({
@@ -84,13 +96,15 @@ function App() {
     if (!session) return;
     if (!isPublic && session.login_required && !session.user) go(`#/signin?next=${encodeURIComponent('#/' + route.raw)}`);
     if ((head === 'signin' || head === 'login') && session.user) go('#/dashboard');
+    // An enrolment-only session can do nothing but set up two-step verification.
+    if (session.profile?.mfa_setup_required && !isPublic && head !== 'account') go('#/account');
   }, [session, isPublic, head, route.raw]);
   useEffect(() => { scrollTo(0, 0); }, [head, sub]);
 
   let page;
-  if (!session) page = <div className="boot">{down ? 'Cannot reach the PROTEGO server. Trying again…' : <span className="boot-logo"><img src="/static/logo.svg" alt="" />PROTEGO</span>}</div>;
+  if (!session) page = <div className="boot">{down ? 'Cannot reach the PROTEGO server. Trying again…' : <span className="boot-logo"><Logo size={72} />PROTEGO</span>}</div>;
   else if (head === '') page = <Landing session={session} />;
-  else if (head === 'signin' || head === 'login') page = <SignIn session={session} onSignedIn={onSignedIn} next={route.query.get('next')} />;
+  else if (head === 'signin' || head === 'login') page = <SignIn session={session} onSignedIn={onSignedIn} next={route.query.get('next')} error={route.query.get('error')} />;
   else if (head === 'signup' || head === 'register') page = <SignUp session={session} />;
   else if (session.login_required && !session.user) page = <div className="boot">Redirecting to sign in…</div>;
   else {
@@ -109,4 +123,6 @@ function App() {
   </AppCtx.Provider>;
 }
 
-createRoot(document.getElementById('root')).render(<StrictMode><App /></StrictMode>);
+// Tests import App without a #root element.
+const root = document.getElementById('root');
+if (root) createRoot(root).render(<StrictMode><App /></StrictMode>);

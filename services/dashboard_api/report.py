@@ -5,6 +5,7 @@ or shown as "Not recorded", never guessed."""
 import html
 import io
 import json
+import os
 import re
 from datetime import datetime, timezone
 
@@ -16,12 +17,13 @@ from reportlab.lib.units import mm
 from reportlab.platypus import (BaseDocTemplate, Frame, KeepTogether, PageTemplate, Paragraph,
                                 Preformatted, Spacer, Table, TableStyle)
 
-INK = colors.HexColor("#10201f")
-MUTED = colors.HexColor("#5b6f6c")
-TEAL = colors.HexColor("#14a38b")
-DARK = colors.HexColor("#0b1716")
-LINE = colors.HexColor("#d5e2df")
-SOFT = colors.HexColor("#eef5f3")
+INK = colors.HexColor("#1d1f21")
+MUTED = colors.HexColor("#5f6468")
+LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "brand", "protego-logo.png")
+TEAL = colors.HexColor("#3f9599")
+DARK = colors.HexColor("#1f2022")
+LINE = colors.HexColor("#dfe3e5")
+SOFT = colors.HexColor("#f2f5f6")
 SEV_COLOR = {"critical": colors.HexColor("#d63a4f"), "high": colors.HexColor("#e07b16"),
              "medium": colors.HexColor("#c79100"), "low": TEAL}
 
@@ -169,27 +171,21 @@ class Doc(BaseDocTemplate):
         c.rect(0, h - 22 * mm, w, 22 * mm, stroke=0, fill=1)
         c.setFillColor(TEAL)
         c.rect(0, h - 22.8 * mm, w, 0.8 * mm, stroke=0, fill=1)
-        # shield mark
+        # the supplied logo, unchanged, on a white disc (as in the dashboard)
         x, y = 18 * mm, h - 17.5 * mm
-        p = c.beginPath()
-        p.moveTo(x + 5 * mm, y + 13 * mm)
-        p.lineTo(x + 10 * mm, y + 11 * mm)
-        p.lineTo(x + 10 * mm, y + 6.5 * mm)
-        p.curveTo(x + 10 * mm, y + 3 * mm, x + 8 * mm, y + 1 * mm, x + 5 * mm, y)
-        p.curveTo(x + 2 * mm, y + 1 * mm, x, y + 3 * mm, x, y + 6.5 * mm)
-        p.lineTo(x, y + 11 * mm)
-        p.close()
-        c.setFillColor(TEAL)
-        c.drawPath(p, stroke=0, fill=1)
-        c.setStrokeColor(colors.white)
-        c.setLineWidth(1.4)
-        c.line(x + 2.6 * mm, y + 6.6 * mm, x + 4.4 * mm, y + 4.6 * mm)
-        c.line(x + 4.4 * mm, y + 4.6 * mm, x + 7.6 * mm, y + 8.6 * mm)
+        d = 13 * mm
+        c.setFillColor(colors.white)
+        c.circle(x + 5 * mm, y + 6.5 * mm, d / 2 + 0.5 * mm, stroke=0, fill=1)
+        try:
+            c.drawImage(LOGO_PATH, x + 5 * mm - d / 2, y + 6.5 * mm - d / 2, width=d, height=d,
+                        preserveAspectRatio=True, mask="auto")
+        except OSError:
+            pass  # logo file missing: the header still renders, without it
         c.setFillColor(colors.white)
         c.setFont("Helvetica-Bold", 14)
         c.drawString(x + 14 * mm, y + 6.4 * mm, "PROTEGO")
         c.setFont("Helvetica", 7.5)
-        c.setFillColor(colors.HexColor("#9fc9c1"))
+        c.setFillColor(colors.HexColor("#85CED1"))
         c.drawString(x + 14 * mm, y + 2.4 * mm, "Agentic SOAR · Incident Report")
         c.setFont("Helvetica", 8)
         c.drawRightString(w - 18 * mm, y + 6.4 * mm, self.meta["id"])

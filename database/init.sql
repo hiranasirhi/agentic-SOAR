@@ -367,3 +367,47 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log (created_at DESC);
 -- Incident ownership
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS assigned_to VARCHAR(64);
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMP;
+
+-- ------------------------------------------------------------
+-- Sign-in security (2026-12): SSO identities, MFA, revocable sessions.
+-- Additive and idempotent. Rollback (loses MFA enrolments and SSO links):
+--   DROP TABLE IF EXISTS user_sessions, user_mfa;
+--   ALTER TABLE dashboard_users DROP COLUMN IF EXISTS auth_source,
+--     DROP COLUMN IF EXISTS oidc_issuer, DROP COLUMN IF EXISTS oidc_subject;
+-- ------------------------------------------------------------
+ALTER TABLE dashboard_users ADD COLUMN IF NOT EXISTS auth_source VARCHAR(10) NOT NULL DEFAULT 'local';
+ALTER TABLE dashboard_users ADD COLUMN IF NOT EXISTS oidc_issuer TEXT;
+ALTER TABLE dashboard_users ADD COLUMN IF NOT EXISTS oidc_subject TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_dashboard_users_oidc ON dashboard_users (oidc_issuer, oidc_subject)
+    WHERE oidc_subject IS NOT NULL;
+
+-- TOTP for local accounts (built-in and registered). The secret is encrypted
+-- (Fernet, MFA_ENCRYPTION_KEY); recovery codes are stored as keyed hashes and
+-- each works once. last_step stops a code from being used twice.
+CREATE TABLE IF NOT EXISTS user_mfa (
+    username VARCHAR(64) PRIMARY KEY,
+    secret_enc TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    recovery_hashes JSONB NOT NULL DEFAULT '[]'::jsonb,
+    last_step BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    enabled_at TIMESTAMPTZ
+);
+
+-- Every dashboard session; a token is only valid while its row is live.
+CREATE TABLE IF NOT EXISTS user_sessions (
+    session_id VARCHAR(64) PRIMARY KEY,
+    username VARCHAR(64) NOT NULL,
+    auth_method VARCHAR(10) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    revoked_reason VARCHAR(40),
+    client_ip VARCHAR(64),
+    user_agent VARCHAR(200)
+);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (username) WHERE revoked_at IS NULL;
+-- SSO sessions keep the IdP's ID token (encrypted) so sign-out can end the IdP
+-- session too (id_token_hint). Rollback: ALTER TABLE user_sessions DROP COLUMN IF EXISTS idp_token_enc;
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS idp_token_enc TEXT;

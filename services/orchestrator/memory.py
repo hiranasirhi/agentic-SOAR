@@ -52,6 +52,19 @@ _incidents_collection = None
 _false_positives_collection = None
 
 _init_lock = threading.Lock()
+# Held by every write and by the backup export (chroma_backup.py), so a backup
+# is a consistent snapshot and never sees half of an update.
+write_lock = threading.RLock()
+
+
+def _writes(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with write_lock:
+            return fn(*args, **kwargs)
+    return wrapper
 _last_attempt = 0.0
 _last_error = None
 
@@ -174,6 +187,7 @@ def warmup(retry_seconds: int = 15):
 # STORE INCIDENT (called by Learning Agent after closure)
 # ============================================
 
+@_writes
 def store_incident(
     incident_id: str,
     behavioral_timeline: str,
@@ -260,6 +274,7 @@ def store_incident(
 # STORE FALSE POSITIVE (called when analyst marks FP)
 # ============================================
 
+@_writes
 def store_false_positive(incident_id: str, behavioral_pattern: str, reason: str = ""):
     if not _ensure_ready():
         print(

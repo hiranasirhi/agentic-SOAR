@@ -1,14 +1,14 @@
 // SVG charts drawn from real API data only. Hover details use data-tip
 // (one global tooltip, see Tooltip in main.jsx).
-import { date, when, SEV, taskMeta, secs } from '../lib/api.js';
+import { date, when, SEV, secs } from '../lib/api.js';
 import { Empty } from './ui.jsx';
 
-const GRID = '#1b3331';
+const GRID = 'var(--line)';
 
-export function SeverityChart({ series, size, shown, resolved = true }) {
+export function SeverityChart({ series, size, shown, resolved = true, height = 260 }) {
   const keys = SEV.filter(s => shown.has(s[0]));
-  const lines = [...keys, ...(resolved ? [['resolved', 'Resolved', '#9fb7b2', '1 3']] : [])];
-  const W = 820, H = 260, L = 38, R = 14, T = 12, B = 34;
+  const lines = [...keys, ...(resolved ? [['resolved', 'Resolved', 'var(--muted)', '1 3']] : [])];
+  const W = 820, H = height, L = 38, R = 14, T = 12, B = 34;
   if (!series?.length) return <Empty title="No incidents in this period">The chart fills in as incidents are detected.</Empty>;
   const peak = Math.max(1, ...series.flatMap(p => lines.map(k => p[k[0]] ?? 0)));
   const step = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].find(s => peak / s <= 5) ?? Math.ceil(peak / 5);
@@ -21,34 +21,25 @@ export function SeverityChart({ series, size, shown, resolved = true }) {
   const colW = (W - L - R) / Math.max(1, series.length - 1);
   const crit = keys.find(k => k[0] === 'critical');
   return <svg className="chart" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Incidents over time by severity">
-    <defs><linearGradient id="g-crit" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor="#ff5d6c" stopOpacity=".28" /><stop offset="1" stopColor="#ff5d6c" stopOpacity="0" /></linearGradient></defs>
+    <defs><linearGradient id="g-crit" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor="#ef6a72" stopOpacity=".22" /><stop offset="1" stopColor="#ef6a72" stopOpacity="0" /></linearGradient></defs>
     {ticks.map(v => <g key={v}><line x1={L} x2={W - R} y1={y(v)} y2={y(v)} stroke={GRID} /><text x={L - 8} y={y(v) + 4} textAnchor="end">{v}</text></g>)}
     {series.map((p, i) => i % every === 0 && <text key={i} x={x(i)} y={H - 12} textAnchor="middle">{label(p.t)}</text>)}
     {crit && <path className="draw-fade" d={`M${x(0)},${y(0)} ${series.map((p, i) => `L${x(i)},${y(p.critical)}`).join(' ')} L${x(series.length - 1)},${y(0)} Z`} fill="url(#g-crit)" />}
     {[...lines].reverse().map(k => <g key={k[0]}>
       <polyline className={k[3] ? undefined : 'draw'} fill="none" stroke={k[2]} strokeWidth="2" strokeLinejoin="round" strokeDasharray={k[3] || undefined} points={series.map((p, i) => `${x(i)},${y(p[k[0]] ?? 0)}`).join(' ')} />
-      {series.map((p, i) => (p[k[0]] ?? 0) > 0 && <circle key={i} cx={x(i)} cy={y(p[k[0]])} r="4" fill={k[2]} stroke="#0b1a19" strokeWidth="2" />)}
+      {series.map((p, i) => (p[k[0]] ?? 0) > 0 && <circle key={i} cx={x(i)} cy={y(p[k[0]])} r="4" fill={k[2]} stroke="var(--surface)" strokeWidth="2" />)}
     </g>)}
     {series.map((p, i) => <rect key={i} x={x(i) - colW / 2} y={T} width={colW} height={H - T - B} fill="transparent" data-tip={`${when(p.t)}|${lines.map(k => `${k[1]}: ${p[k[0]] ?? 0}`).join('|')}`} />)}
   </svg>;
 }
 
-export function Donut({ states, unit = 'tasks', meta = taskMeta, none }) {
-  const order = Object.keys(states || {}).filter(k => states[k]);
-  const total = order.reduce((n, k) => n + states[k], 0);
-  if (!total) return <Empty title={none ?? 'No agent tasks yet'}>Results appear here when the first incident is planned.</Empty>;
-  const R = 70, C = 2 * Math.PI * R; let off = 0;
-  const pct = k => Math.round(states[k] / total * 1000) / 10;
-  return <div className="donut"><svg viewBox="0 0 190 190" role="img" aria-label={`${unit} by result`}>
-    <circle cx="95" cy="95" r={R} fill="none" stroke={GRID} strokeWidth="28" />
-    {order.map(k => {
-      const len = states[k] / total * C, gap = order.length > 1 ? 2 : 0;
-      const el = <circle key={k} className="arc" cx="95" cy="95" r={R} fill="none" stroke={meta(k)[2]} strokeWidth="28" strokeDasharray={`${Math.max(len - gap, 1)} ${C}`} strokeDashoffset={-off} transform="rotate(-90 95 95)" data-tip={`${meta(k)[0]}|${states[k]} ${unit} (${pct(k)}%)`} />;
-      off += len; return el;
-    })}
-    <text x="95" y="95" textAnchor="middle" style={{ fontSize: 28, fontWeight: 600, fill: '#e6f2ef' }}>{total}</text>
-    <text x="95" y="114" textAnchor="middle" style={{ fontSize: 12, fill: '#86a29d' }}>{unit}</text></svg>
-    <ul>{order.map(k => <li key={k}><span><i className="dot" style={{ background: meta(k)[2] }} />{meta(k)[0]}</span><span className="num muted">{pct(k)}%</span></li>)}</ul></div>;
+/** One horizontal bar split by category; parts: [key, label, color, count]. */
+export function StackBar({ parts, unit = 'tasks', none = 'Nothing recorded yet' }) {
+  const shown = parts.filter(p => p[3] > 0), total = shown.reduce((n, p) => n + p[3], 0);
+  if (!total) return <Empty title={none}>Results appear here as work is done.</Empty>;
+  return <div><div className="stackbar" role="img" aria-label={shown.map(p => `${p[1]} ${p[3]}`).join(', ')}>
+    {shown.map(p => <i key={p[0]} style={{ width: `${p[3] / total * 100}%`, background: p[2] }} data-tip={`${p[1]}|${p[3]} ${unit} (${Math.round(p[3] / total * 100)}%)`} />)}</div>
+    <div className="stack-legend">{shown.map(p => <span key={p[0]}><i className="dot-s" style={{ background: p[2] }} />{p[1]} <b className="num">{p[3]}</b></span>)}</div></div>;
 }
 
 export function Bars({ rows, none }) {
@@ -59,9 +50,9 @@ export function Bars({ rows, none }) {
 }
 
 // Stacked daily columns; keys: [key, label, color]
-export function Columns({ series, keys, none = 'No activity in this period' }) {
+export function Columns({ series, keys, none = 'No activity in this period', width = 560 }) {
   if (!series?.length) return <Empty title={none}>Bars appear once there is activity.</Empty>;
-  const W = 560, H = 190, L = 30, B = 26, T = 8, slot = (W - L) / series.length, bw = Math.min(34, slot * .56);
+  const W = width, H = 190, L = 30, B = 26, T = 8, slot = (W - L) / series.length, bw = Math.min(34, slot * .56);
   const peak = Math.max(1, ...series.map(p => keys.reduce((n, k) => n + (+p[k[0]] || 0), 0)));
   const y = v => (H - B - T) * v / peak;
   const every = Math.ceil(series.length / 10);
@@ -80,7 +71,7 @@ export function Columns({ series, keys, none = 'No activity in this period' }) {
 export function TrendLine({ rows, field, color = 'var(--accent)', fmt = v => v, none = 'Not measured yet' }) {
   const pts = (rows || []).filter(r => r[field] !== null && r[field] !== undefined);
   if (!pts.length) return <Empty title={none}>Values appear after incidents are closed and learned.</Empty>;
-  const W = 520, H = 150, L = 8, R = 8, T = 14, B = 22;
+  const W = 380, H = 150, L = 8, R = 8, T = 14, B = 22;
   const max = Math.max(...pts.map(p => +p[field])) || 1;
   const x = i => L + (pts.length < 2 ? .5 : i / (pts.length - 1)) * (W - L - R);
   const y = v => T + (1 - v / max) * (H - T - B);
@@ -96,41 +87,27 @@ export function TrendLine({ rows, field, color = 'var(--accent)', fmt = v => v, 
   </svg>;
 }
 
-// Half-circle gauge for a 0..1 share
-export function Gauge({ value, label, sub }) {
-  const v = value === null || value === undefined ? null : Math.max(0, Math.min(1, value));
-  const R = 80, C = Math.PI * R;
-  const tone = v === null ? '#4a625e' : v >= .8 ? 'var(--green)' : v >= .5 ? 'var(--amber)' : 'var(--red)';
-  return <div className="gauge"><svg viewBox="0 0 200 118" role="img" aria-label={`${label}: ${v === null ? 'no data' : Math.round(v * 100) + '%'}`}>
-    <defs><linearGradient id="g-gauge" x1="0" x2="1"><stop offset="0" stopColor="#ff5d6c" /><stop offset=".5" stopColor="#f5a524" /><stop offset="1" stopColor="#36d69a" /></linearGradient></defs>
-    <path d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke={GRID} strokeWidth="14" strokeLinecap="round" />
-    {v !== null && <path className="gauge-arc" d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="url(#g-gauge)" strokeWidth="14" strokeLinecap="round" strokeDasharray={`${v * C} ${C}`} />}
-    <text x="100" y="86" textAnchor="middle" style={{ fontSize: 34, fontWeight: 600, fill: '#e6f2ef' }}>{v === null ? '–' : Math.round(v * 100)}<tspan style={{ fontSize: 15, fill: '#86a29d' }}>{v === null ? '' : '%'}</tspan></text>
-    <text x="100" y="108" textAnchor="middle" style={{ fontSize: 12, fill: tone }}>{label}</text>
-  </svg>{sub && <p className="small muted" style={{ textAlign: 'center' }}>{sub}</p>}</div>;
-}
-
 // Attacker IP -> host -> technique, three columns, from stored incidents only.
 export function Topology({ links }) {
   if (!links?.length) return <Empty title="No relationships yet">Links between attacking IPs, targeted hosts and techniques appear as incidents are detected.</Empty>;
   const col = k => [...new Map(links.map(l => [l[k] ?? 'unmapped', 0])).keys()].slice(0, 9);
   const srcs = col('src'), hosts = col('host'), techs = col('tech');
-  const W = 640, rowH = 38, H = Math.max(srcs.length, hosts.length, techs.length) * rowH + 30;
-  const X = [90, 320, 550];
+  const W = 1000, rowH = 34, H = Math.max(srcs.length, hosts.length, techs.length) * rowH + 30;
+  const X = [160, 500, 840];
   const yOf = (arr, v) => 26 + (arr.indexOf(v) + .5) * ((H - 30) / arr.length);
-  const color = sev => sev >= 9 ? '#ff5d6c' : sev >= 4 ? '#f5a524' : '#2ee6c1';
+  const color = sev => sev >= 9 ? 'var(--bad)' : sev >= 4 ? 'var(--warn)' : 'var(--aqua)';
   const node = (x, y, text, kind, active) => <g key={kind + text} className="topo-node" transform={`translate(${x},${y})`}>
-    <circle r="11" fill="#0b1a19" stroke={active ? '#2ee6c1' : '#24423f'} strokeWidth="1.6" />
-    <circle r="4" fill={kind === 'src' ? '#ff5d6c' : kind === 'host' ? '#2ee6c1' : '#9a8cf0'} />
-    <text x={kind === 'src' ? -18 : 18} y="4" textAnchor={kind === 'src' ? 'end' : 'start'} style={{ fontSize: 11, fill: '#c4d8d4' }}>{String(text).length > 24 ? String(text).slice(0, 23) + '…' : text}</text></g>;
+    <circle r="11" fill="var(--surface)" stroke={active ? 'var(--aqua)' : 'var(--line-2)'} strokeWidth="1.6" />
+    <circle r="4" fill={kind === 'src' ? 'var(--bad)' : kind === 'host' ? 'var(--aqua)' : 'var(--violet)'} />
+    <text x={kind === 'src' ? -18 : 18} y="4" textAnchor={kind === 'src' ? 'end' : 'start'} style={{ fontSize: 11, fill: 'var(--text)' }}>{String(text).length > 24 ? String(text).slice(0, 23) + '…' : text}</text></g>;
   const act = (k, v) => links.some(l => (l[k] ?? 'unmapped') === v && l.active);
   return <svg className="chart topo" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Attacker, host and technique relationships">
-    {[['Attacking IP', 0], ['Targeted host', 1], ['ATT&CK technique', 2]].map(([t, i]) => <text key={t} x={X[i]} y="12" textAnchor="middle" style={{ fontSize: 10.5, fill: '#5c7672', letterSpacing: 1 }}>{t.toUpperCase()}</text>)}
+    {[['Attacking IP', 0], ['Targeted host', 1], ['ATT&CK technique', 2]].map(([t, i]) => <text key={t} x={X[i]} y="12" textAnchor="middle" style={{ fontSize: 10.5, fill: 'var(--faint)', letterSpacing: 1 }}>{t.toUpperCase()}</text>)}
     {links.filter(l => srcs.includes(l.src) && hosts.includes(l.host)).map((l, i) => {
       const y1 = yOf(srcs, l.src), y2 = yOf(hosts, l.host), t = l.tech ?? 'unmapped', y3 = techs.includes(t) ? yOf(techs, t) : null;
       return <g key={i} data-tip={`${l.src} → ${l.host}${l.tech ? ' · ' + l.tech : ''}|${l.n} incident${l.n > 1 ? 's' : ''}, highest severity ${l.sev ?? '?'}${l.active ? '|still active' : ''}`}>
-        <path className={`topo-link ${l.active ? 'live' : ''}`} d={`M${X[0]},${y1} C${X[0] + 110},${y1} ${X[1] - 110},${y2} ${X[1]},${y2}`} stroke={color(l.sev)} strokeWidth={Math.min(1 + l.n, 4)} fill="none" />
-        {y3 !== null && <path className="topo-link" d={`M${X[1]},${y2} C${X[1] + 110},${y2} ${X[2] - 110},${y3} ${X[2]},${y3}`} stroke="#3a5a56" strokeWidth={Math.min(1 + l.n, 4)} fill="none" />}
+        <path className={`topo-link ${l.active ? 'live' : ''}`} d={`M${X[0]},${y1} C${X[0] + 170},${y1} ${X[1] - 170},${y2} ${X[1]},${y2}`} stroke={color(l.sev)} strokeWidth={Math.min(1 + l.n, 4)} fill="none" />
+        {y3 !== null && <path className="topo-link" d={`M${X[1]},${y2} C${X[1] + 170},${y2} ${X[2] - 170},${y3} ${X[2]},${y3}`} stroke="var(--base)" strokeWidth={Math.min(1 + l.n, 4)} fill="none" />}
       </g>;
     })}
     {srcs.map(v => node(X[0], yOf(srcs, v), v, 'src', act('src', v)))}

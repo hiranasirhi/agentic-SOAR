@@ -1,0 +1,7 @@
+# Backend test dependencies (CI and local). Heavy ML packages (chromadb,
+# sentence-transformers) are not needed: those tests skip without them.
+-r services/dashboard_api/requirements.txt
+-r services/agents/requirements.txt
+pytest>=8
+pytest-timeout>=2.3
+httpx>=0.27
