@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { api, enc, ago, when, secs, ms, pct, words, AGENT_JOB, ROLE_LABEL } from '../lib/api.js';
+import { api, enc, ago, when, secs, ms, pct, words, taskMeta, AGENT_JOB, ROLE_LABEL } from '../lib/api.js';
 import { usePoll, useApp } from '../lib/hooks.js';
-import { Head, Card, Kpi, HoursSelect, Chip, Sev, Time, Empty, IncLink, TaskChip, StatusChip, ApprovalChip, Feed, PageSkeleton, LoadError } from '../ui/ui.jsx';
-import { Columns, TrendLine, Donut } from '../ui/charts.jsx';
+import { Head, Card, Stats, HoursSelect, Chip, Sev, Time, Empty, IncLink, TaskChip, StatusChip, ApprovalChip, Feed, PageSkeleton, LoadError } from '../ui/ui.jsx';
+import { Columns, TrendLine, StackBar, Bars, Topology } from '../ui/charts.jsx';
 import { IconBox } from '../ui/icons.jsx';
 import { health, agentState, PipelineFlow, ChecksTable, DecisionCard, DecisionList, workflowText } from './common.jsx';
 
@@ -17,6 +17,8 @@ export function Agents() {
   const hb = Object.fromEntries((h.agents ?? []).map(x => [x.agent, x]));
   return <>
     <Head title="Agent Health" sub="Each agent's heartbeat, current work, errors and track record"><HoursSelect value={hours} onChange={setHours} /></Head>
+    <Card className="mb" title="Task outcomes" extra={<span className="small muted">All agents, in this period</span>}>
+      <StackBar parts={['completed', 'running', 'pending', 'failed', 'held', 'skipped', 'cancelled'].map(k => [k, taskMeta(k)[0], taskMeta(k)[2], a.agents.reduce((n, g) => n + (g.states?.[k] ?? 0), 0)])} none="No agent tasks yet" /></Card>
     <div className="grid stagger">{a.agents.map(g => {
       const beat = hb[g.agent] ?? { agent: g.agent, alive: g.alive };
       const [st, tone, why] = agentState(beat, a), s = g.states, t = g.running[0];
@@ -31,7 +33,7 @@ export function Agents() {
         {g.agent === 'learning' && <a className="small" href="#/learning">See every learning step, embedding and ChromaDB update ›</a>}
       </section>;
     })}</div>
-    <div className="grid"><Card className="c7" title="Task history">{a.tasks.length ? <div className="scroll"><table><thead><tr><th>Agent</th><th>Task</th><th>Incident</th><th>Result</th><th>Time</th></tr></thead><tbody>{a.tasks.slice(0, 40).map(t => <tr key={t.task_id}><td><b>{words(t.agent)}</b></td><td>{words(t.action)}{t.error && <div className="small muted">{words(t.error).slice(0, 110)}</div>}</td><td><IncLink id={t.incident_id} /></td><td><TaskChip s={t.state} /></td><td><Time v={t.at} /></td></tr>)}</tbody></table></div> : <Empty title="No tasks in this period">Pick a longer period or wait for an incident.</Empty>}</Card>
+    <div className="grid"><Card className="c7" title="Task history" extra={<span className="small muted">latest {Math.min(a.tasks.length, 40)}</span>}>{a.tasks.length ? <div className="scroll" style={{ maxHeight: 560, overflowY: 'auto' }}><table><thead><tr><th>Agent</th><th>Task</th><th>Incident</th><th>Result</th><th>Time</th></tr></thead><tbody>{a.tasks.slice(0, 40).map(t => <tr key={t.task_id}><td><b>{words(t.agent)}</b></td><td>{words(t.action)}{t.error && <div className="small muted">{words(t.error).slice(0, 110)}</div>}</td><td><IncLink id={t.incident_id} /></td><td><TaskChip s={t.state} /></td><td><Time v={t.at} /></td></tr>)}</tbody></table></div> : <Empty title="No tasks in this period">Pick a longer period or wait for an incident.</Empty>}</Card>
       <Card className="c5" title="How the orchestrator decided"><DecisionList decisions={r.decisions} /></Card></div>
   </>;
 }
@@ -56,12 +58,12 @@ export function Learning() {
   return <>
     <Head title="Learning Agent" sub="How PROTEGO turns closed incidents into knowledge it reuses for the next attack"><HoursSelect value={hours} onChange={setHours} /></Head>
     {!d.tracking_since && <Card className="mb"><p className="muted">No learning step has been recorded yet. Steps are tracked from this version on; counts that come from incidents and ChromaDB are complete.</p></Card>}
-    <div className="grid stagger">
-      <Kpi label="Incidents Learned" value={t.processed} sub={`in this period · ${t.processed_ever} in total · ${t.waiting} waiting`} icon="learning" lead />
-      <Kpi label="Embeddings Generated" value={t.embeddings_generated} sub={t.embedding_dimensions ? `${t.embedding_dimensions}-dimension vectors · ${t.embedding_model}` : `model ${t.embedding_model ?? 'not reported'}`} icon="vector" iconTone="i-timer" />
-      <Kpi label="Stored in ChromaDB" value={m.available ? m.incidents_count + (m.false_positives_count ?? 0) : '–'} sub={m.available ? `knowledge-base records · ${t.embeddings_indexed} indexed in this period` : `ChromaDB unavailable: ${m.error ?? 'no answer'}`} icon="database" iconTone="i-check" tone={m.available ? '' : 't-bad'} />
-      <Kpi label="Knowledge Retrievals" value={t.retrievals} sub={t.retrievals ? `${t.retrievals_with_matches} found similar past incidents (${pct(t.retrievals_with_matches, t.retrievals)})` : 'none in this period'} icon="search" iconTone="i-timer" />
-    </div>
+    <Stats items={[
+      { label: 'Incidents learned', value: t.processed, sub: `in this period · ${t.processed_ever} in total · ${t.waiting} waiting`, lead: true },
+      { label: 'Embeddings generated', value: t.embeddings_generated, sub: t.embedding_dimensions ? `${t.embedding_dimensions}-dimension vectors · ${t.embedding_model}` : `model ${t.embedding_model ?? 'not reported'}` },
+      { label: 'Stored in ChromaDB', value: m.available ? m.incidents_count + (m.false_positives_count ?? 0) : '–', sub: m.available ? `knowledge-base records · ${t.embeddings_indexed} indexed in this period` : `ChromaDB unavailable: ${m.error ?? 'no answer'}`, tone: m.available ? '' : 't-bad' },
+      { label: 'Knowledge retrievals', value: t.retrievals, sub: t.retrievals ? `${t.retrievals_with_matches} found similar past incidents (${pct(t.retrievals_with_matches, t.retrievals)})` : 'none in this period' },
+    ]} />
     <Card className="mb" title="Learning pipeline" extra={<span className="small muted">Steps run for each closed incident, in order · counts in this period</span>}>
       <div className="lpipe">{d.pipeline.map(s => <StageBox key={s.stage} s={s} />)}</div>
       <h3>Knowledge use and upkeep</h3><div className="lpipe">{d.knowledge.map(s => <StageBox key={s.stage} s={s} />)}</div></Card>
@@ -109,12 +111,12 @@ export function Verification() {
   const d = p.data, n = f => d.checks.filter(f).length;
   return <>
     <Head title="Response Verification" sub="Proof that each response action really took effect, and stayed in effect" />
-    <div className="grid stagger">
-      <Kpi label="In Place" value={n(c => c.last_check_ok === true)} sub={`of ${d.checks.length} changes`} icon="check" lead />
-      <Kpi label="Waiting" value={n(c => c.last_check_ok === null)} sub="for the first check" icon="timer" iconTone="i-timer" />
-      <Kpi label="Re-applied" value={n(c => c.reapply_count > 0)} sub="undone, then fixed automatically" icon="heart" iconTone="i-heart" />
-      <Kpi label="Escalated" value={n(c => c.escalated)} sub="need a person" icon="alert" iconTone="i-alert" tone={n(c => c.escalated) ? 't-bad' : ''} />
-    </div>
+    <Stats items={[
+      { label: 'In place', value: n(c => c.last_check_ok === true), sub: `of ${d.checks.length} changes`, lead: true },
+      { label: 'Waiting', value: n(c => c.last_check_ok === null), sub: 'for the first check' },
+      { label: 'Re-applied', value: n(c => c.reapply_count > 0), sub: 'undone, then fixed automatically' },
+      { label: 'Escalated', value: n(c => c.escalated), sub: 'need a person', tone: n(c => c.escalated) ? 't-bad' : '' },
+    ]} />
     <Card className="mb" title="Verified changes"><ChecksTable rows={d.checks} /></Card>
     <Card title="Response and containment actions">{d.actions.length ? <div className="scroll"><table><thead><tr><th>Agent</th><th>Action</th><th>Attack</th><th>Incident</th><th>Result</th><th>Time</th></tr></thead><tbody>{d.actions.map(t => <tr key={t.task_id}><td><b>{t.agent}</b></td><td>{words(t.action)}{t.error && <div className="small muted">{words(t.error).slice(0, 140)}</div>}</td><td className="grow">{t.rule_description ?? '–'}</td><td><IncLink id={t.incident_id} /></td><td><TaskChip s={t.state} /></td><td><Time v={t.at} /></td></tr>)}</tbody></table></div> : <Empty title="No actions yet">Nothing has been changed on any machine.</Empty>}</Card>
   </>;
@@ -124,15 +126,16 @@ export function Verification() {
 const DEP = { ok: ['Connected', 'ok'], configured: ['Set up', 'ok'], degraded: ['Limited', 'warn'], down: ['Not reachable', 'bad'], not_configured: ['Not set up', ''] };
 const HEAL = { container_restarted: 'Restarted the container', restart: 'Restarted the container', restarted: 'Restarted the container' };
 export function System() {
-  const p = usePoll(async () => { const [s, h, f] = await Promise.all([api('/system'), api('/healing/events?limit=50'), api('/failed_events?limit=10')]); return { s, h, f }; }, []);
+  const p = usePoll(async () => { const [s, h, f, i] = await Promise.all([api('/system'), api('/healing/events?limit=50'), api('/failed_events?limit=10'), api('/integrations').catch(() => null)]); return { s, h, f, i }; }, []);
   if (!p.data) return <Wait {...p} />;
-  const { s, h, f } = p.data, x = health(s), o = s.orchestrator, hb = s.pipeline?.heartbeat;
+  const { s, h, f, i } = p.data, x = health(s), o = s.orchestrator, hb = s.pipeline?.heartbeat;
   const svc = [['Orchestrator', o?.status === 'running', o?.status === 'running' ? `${s.active_plans} plans running` : o?.error ?? 'down'], ['Kafka', o?.kafka?.connected, o?.kafka?.connected ? 'messages flowing' : o?.kafka?.last_error ?? 'not connected'], ['Redis', o?.redis === 'connected', o?.redis ?? 'unknown'], ['PostgreSQL', s.postgres?.state === 'ok', s.postgres?.detail],
     ['AI memory (ChromaDB)', s.memory?.available, s.memory?.available ? `${s.memory.incidents_count} incidents, ${s.memory.false_positives_count} false alarms` : s.memory?.error ?? 'not ready'], ['Watchdog', s.watchdog_alive, s.watchdog_alive ? 'watching every container' : 'no heartbeat'], ['Pipeline test message', hb?.ok, hb ? `${secs(hb.latency_seconds)} round trip` : 'no reading']];
   const ev = h.events ?? [], recovered = ev.filter(e => e.recovered_at).length;
   return <>
     <Head title="System Health" sub="Every part of PROTEGO, its connections, and how it repairs itself"><Chip tone={x.chip}>{x.word}</Chip></Head>
     <Card className="mb" title="Pipeline"><PipelineFlow s={s} /></Card>
+    {i && <Integrations i={i} />}
     <div className="grid"><Card className="c5" title="Core services"><table><tbody>{svc.map(([n, ok, t]) => <tr key={n}><td><b>{n}</b><div className="small muted">{t}</div></td><td style={{ textAlign: 'right' }}><Chip tone={ok ? 'ok' : 'bad'}>{ok ? 'Working' : 'Problem'}</Chip></td></tr>)}{(s.agents ?? []).map(a => <tr key={a.agent}><td><b>{a.agent} agent</b></td><td style={{ textAlign: 'right' }}><Chip tone={a.alive ? 'ok' : 'bad'}>{a.alive ? 'Working' : 'Offline'}</Chip></td></tr>)}</tbody></table></Card>
       <Card className="c7" title="Outside connections" extra={<span className="small muted">{s.dependencies?.checked_at ? `checked ${ago(s.dependencies.checked_at)}` : 'checking…'}</span>}><table><tbody>{(s.dependencies?.items ?? []).map(d => <tr key={d.name}><td><b>{d.name}</b><div className="small muted">{d.role}</div></td><td className="small muted">{d.detail}{d.ms !== undefined && ` (${d.ms} ms)`}</td><td style={{ textAlign: 'right' }}><Chip tone={(DEP[d.state] ?? ['', ''])[1]}>{(DEP[d.state] ?? [words(d.state)])[0]}</Chip></td></tr>)}</tbody></table></Card></div>
     <div className="grid"><Card className="c8" title="Self-healing log" extra={<span className="small muted">{ev.length ? `${recovered} of ${ev.length} recovered` : ''}</span>}>
@@ -141,6 +144,20 @@ export function System() {
         <td>{HEAL[e.event_type] ?? words(e.event_type)}</td><td><Chip tone={e.recovered_at ? 'ok' : 'bad'}>{e.recovered_at ? 'Recovered' : 'Not recovered'}</Chip></td><td>{secs(e.recovery_time_seconds)}</td><td><Time v={e.recovered_at ?? e.created_at} /></td></tr>)}</tbody></table></div> : <Empty title="Nothing needed repair">Restarts and fixes are listed here.</Empty>}</Card>
       <Card className="c4" title="Messages that could not be processed">{f.events.length ? <table><tbody>{f.events.map((e, k) => <tr key={k}><td>{e.kafka_topic}</td><td><Time v={e.received_at} /></td></tr>)}</tbody></table> : <Empty title="None">Every message was handled.</Empty>}</Card></div>
   </>;
+}
+
+const HIVE = { ok: ['Connected', 'ok'], not_configured: ['Not set up', ''], unknown: ['Not checked yet', ''], unreachable: ['Unreachable', 'bad'],
+  authentication: ['API key rejected', 'bad'], licence: ['Licence problem', 'bad'], permission: ['Missing permission', 'warn'],
+  incompatible_api: ['Unsupported version', 'bad'], server_error: ['Server error', 'bad'], rate_limited: ['Rate limited', 'warn'] };
+function Integrations({ i }) {
+  const t = i.thehive ?? {}, [hw, ht] = HIVE[t.status] ?? [words(t.status ?? 'unknown'), 'warn'], b = i.backup ?? {};
+  return <Card className="mb" title="Integrations and backups"><table><tbody>
+    <tr><td><b>TheHive</b><div className="small muted">case management{t.checked_at && ` · checked ${ago(t.checked_at)}`}{t.queued_events ? ` · ${t.queued_events} updates queued` : ''}</div>
+      {t.advice && t.status !== 'ok' && <div className="small">{t.advice}</div>}</td><td style={{ textAlign: 'right' }}><Chip tone={ht}>{hw}</Chip></td></tr>
+    <tr><td><b>Slack</b><div className="small muted">alert messages</div></td><td style={{ textAlign: 'right' }}><Chip tone={i.slack?.configured ? 'ok' : ''}>{i.slack?.configured ? 'Set up' : 'Not set up'}</Chip></td></tr>
+    <tr><td><b>Backups</b><div className="small muted">PostgreSQL + ChromaDB{b.last_success ? ` · last good backup ${b.last_success.replace('protego-', '')}` : ''}{b.ok === false && b.error ? ` · last attempt failed: ${b.error}` : ''}</div></td>
+      <td style={{ textAlign: 'right' }}><Chip tone={b.ok === true ? 'ok' : b.ok === false ? 'bad' : 'warn'}>{b.ok === true ? 'Backed up' : b.ok === false ? 'Failed' : 'No backup yet'}</Chip></td></tr>
+  </tbody></table></Card>;
 }
 
 // ------------------------------------------------------------ analyst (human in the loop)
@@ -172,30 +189,37 @@ export function Analyst() {
 // ------------------------------------------------------------ metrics
 export function Metrics() {
   const [days, setDays] = useState(30);
-  const p = usePoll(async () => { const [t, m] = await Promise.all([api(`/metrics/trend?days=${days}`), api(`/metrics/summary?days=${days}`)]); return { t, m }; }, [days]);
+  const p = usePoll(async () => {
+    const [t, m, o] = await Promise.all([api(`/metrics/trend?days=${days}`), api(`/metrics/summary?days=${days}`), api(`/overview?hours=${days * 24}`)]);
+    return { t, m, o };
+  }, [days]);
   if (!p.data) return <Wait {...p} />;
-  const { t, m } = p.data, fpr = m.false_positive_rate;
-  const outcome = { closed: (t.volume ?? []).reduce((n, x) => n + +x.resolved, 0), open: Math.max(0, (t.volume ?? []).reduce((n, x) => n + +x.opened, 0) - (t.volume ?? []).reduce((n, x) => n + +x.resolved, 0)) };
+  const { t, m, o } = p.data, fpr = m.false_positive_rate;
+  const opened = (t.volume ?? []).reduce((n, x) => n + +x.opened, 0), resolved = (t.volume ?? []).reduce((n, x) => n + +x.resolved, 0);
   return <>
-    <Head title="Performance Metrics" sub="Mean time to detect, mean time to respond and false-positive rate, measured on every learned incident">
+    <Head title="Metrics" sub="Response performance and the threat landscape, from learned incidents">
       <select aria-label="Period" value={days} onChange={e => setDays(+e.target.value)}>{[[7, 'Last 7 days'], [30, 'Last 30 days'], [90, 'Last 90 days'], [365, 'Last year']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></Head>
-    <div className="grid stagger">
-      <Kpi label="MTTD" value={secs(m.avg_mttd_seconds)} sub="mean time from alert to incident" icon="timer" lead />
-      <Kpi label="MTTR" value={secs(m.avg_mttr_seconds)} sub={`mean time to respond · median ${secs(m.median_mttr_seconds)}`} icon="timer" iconTone="i-timer" />
-      <Kpi label="False Positive Rate" value={fpr === null || fpr === undefined ? '–' : `${Math.round(fpr * 1000) / 10}%`} sub={`of ${m.incidents_measured ?? 0} measured incidents`} icon="check" iconTone="i-alert" />
-      <Kpi label="Self-Healing" value={(m.healing || []).reduce((n, x) => n + x.n, 0)} sub="automatic recoveries in this period" icon="heart" iconTone="i-heart" />
-    </div>
+    <Stats items={[
+      { label: 'Mean time to detect', value: secs(m.avg_mttd_seconds), sub: 'MTTD · alert to incident', lead: true },
+      { label: 'Mean time to respond', value: secs(m.avg_mttr_seconds), sub: `MTTR · median ${secs(m.median_mttr_seconds)}` },
+      { label: 'False positive rate', value: fpr === null || fpr === undefined ? '–' : `${Math.round(fpr * 1000) / 10}%`, sub: `FPR · of ${m.incidents_measured ?? 0} measured incidents` },
+      { label: 'Self-healing', value: (m.healing || []).reduce((n, x) => n + x.n, 0), sub: 'automatic recoveries', href: '#/system' },
+    ]} />
     <div className="grid">
       <Card className="c4" title="MTTD per day"><TrendLine rows={t.days} field="mttd" fmt={secs} /></Card>
-      <Card className="c4" title="MTTR per day"><TrendLine rows={t.days} field="mttr" fmt={secs} color="var(--amber)" /></Card>
-      <Card className="c4" title="False-positive rate per day"><TrendLine rows={t.days} field="fp_rate" fmt={v => `${Math.round(v * 1000) / 10}%`} color="var(--violet)" /></Card>
+      <Card className="c4" title="MTTR per day"><TrendLine rows={t.days} field="mttr" fmt={secs} /></Card>
+      <Card className="c4" title="False positive rate per day"><TrendLine rows={t.days} field="fp_rate" fmt={v => `${Math.round(v * 1000) / 10}%`} /></Card>
     </div>
-    <div className="grid">
-      <Card className="c8" title="Incidents opened and resolved" extra={<div className="legend"><span><i style={{ background: 'var(--amber)' }} />Opened</span><span><i style={{ background: 'var(--accent)' }} />Resolved</span></div>}>
-        <Columns series={t.volume} keys={[['opened', 'Opened', 'var(--amber)'], ['resolved', 'Resolved', 'var(--accent)']]} none="No incidents in this period" /></Card>
-      <Card className="c4" title="Outcome in this period"><Donut states={outcome} unit="incidents" none="No incidents yet" meta={k => k === 'closed' ? ['Resolved', 'ok', '#2ee6c1'] : ['Still open', 'warn', '#f5a524']} /></Card>
-    </div>
-    <p className="small muted">MTTD and MTTR are written by the learning agent when an incident is learned, so open incidents are not yet included. Days without learned incidents have no point.</p>
+    <Card className="mb" title="Incidents opened and resolved" extra={<div className="legend"><span><i style={{ background: 'var(--base)' }} />Opened<b className="num">{opened}</b></span><span><i style={{ background: 'var(--aqua)' }} />Resolved<b className="num">{resolved}</b></span></div>}>
+      <Columns series={t.volume} keys={[['opened', 'Opened', 'var(--base)'], ['resolved', 'Resolved', 'var(--aqua)']]} none="No incidents in this period" width={1100} /></Card>
+    <Card title="Threat landscape" extra={<span className="small muted">Attacking IP → targeted host → ATT&amp;CK technique</span>}>
+      <Topology links={o.topology?.links} />
+      <div className="landscape">
+        <div><h3>Techniques</h3><Bars rows={o.techniques} none="No techniques seen" /></div>
+        <div><h3>Attacking IPs</h3><Bars rows={o.top_sources} none="No source IPs seen" /></div>
+        <div><h3>Targeted hosts</h3><Bars rows={o.top_hosts} none="No hosts targeted" /></div>
+      </div></Card>
+    <p className="small muted" style={{ marginTop: 14 }}>MTTD and MTTR are recorded when an incident is learned, so open incidents are not yet included.</p>
   </>;
 }
 
@@ -213,19 +237,31 @@ export function Users() {
     catch (e) { if (e.status === 401) authLost(); else toast(e.message, true); }
     finally { setBusy(null); }
   };
+  const act = async (u, what, ok, confirm) => {
+    if (!(await ask({ ...confirm, label: null }))) return;
+    setBusy(u.username);
+    try { await api(`/users/${enc(u.username)}/${what}`, {}); toast(ok); p.reload(); }
+    catch (e) { if (e.status === 401) authLost(); else toast(e.message, true); }
+    finally { setBusy(null); }
+  };
   return <>
     <Head title="Users and Access" sub="Approve account requests and decide who can approve automated responses">{p.data.pending > 0 && <Chip tone="warn">{p.data.pending} waiting</Chip>}</Head>
-    <Card><div className="scroll"><table><thead><tr><th>Person</th><th>Role</th><th>Status</th><th>Requested</th><th>Last sign-in</th><th /></tr></thead><tbody>{p.data.users.map(u => {
+    <Card><div className="scroll"><table><thead><tr><th>Person</th><th>Role</th><th>Status</th><th>Sign-in</th><th>Requested</th><th>Last sign-in</th><th /></tr></thead><tbody>{p.data.users.map(u => {
       const [st, tone] = STATUS_CHIP[u.status] ?? [u.status, ''], me = u.username === user;
       return <tr key={u.username} className={u.status === 'pending' ? 'hl' : ''}><td className="grow"><b>{u.display_name}</b> <span className="muted small">@{u.username}</span>{u.email && <div className="small muted">{u.email}</div>}{u.requested_note && <div className="small">“{u.requested_note}”</div>}</td>
-        <td>{u.builtin ? <Chip>{ROLE_LABEL[u.role]} · .env</Chip> : <select aria-label={`Role of ${u.username}`} value={u.role} disabled={busy === u.username || me} onChange={e => change(u, { role: e.target.value }, 'Role changed.', e.target.value !== 'viewer' && { title: `Make ${u.username} ${ROLE_LABEL[e.target.value].toLowerCase()}?`, text: e.target.value === 'admin' ? 'Administrators can manage every account and approve responses.' : 'Analysts can approve or reject automated responses on real machines.', button: 'Change role' })}>
+        <td>{u.builtin ? <Chip>{ROLE_LABEL[u.role]} · .env</Chip> : <select aria-label={`Role of ${u.username}`} value={u.role} disabled={busy === u.username || me || u.auth_source === 'oidc'} title={u.auth_source === 'oidc' ? 'Set by the identity provider' : undefined} onChange={e => change(u, { role: e.target.value }, 'Role changed.', e.target.value !== 'viewer' && { title: `Make ${u.username} ${ROLE_LABEL[e.target.value].toLowerCase()}?`, text: e.target.value === 'admin' ? 'Administrators can manage every account and approve responses.' : 'Analysts can approve or reject automated responses on real machines.', button: 'Change role' })}>
           {Object.entries(ROLE_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>}</td>
-        <td><Chip tone={tone}>{st}</Chip>{u.can_approve && <div className="small muted">can approve</div>}</td><td>{u.created_at ? <Time v={u.created_at} /> : '–'}</td><td>{u.last_login_at ? <Time v={u.last_login_at} /> : <span className="muted">never</span>}</td>
-        <td>{!u.builtin && !me && <div className="controls" style={{ flexWrap: 'nowrap' }}>
+        <td><Chip tone={tone}>{st}</Chip>{u.can_approve && <div className="small muted">can approve</div>}</td>
+        <td><span className="small">{u.auth_source === 'oidc' ? 'SSO' : u.builtin ? 'Password (.env)' : 'Password'}</span>{u.auth_source !== 'oidc' && <div><Chip tone={u.mfa_enabled ? 'ok' : ''}>{u.mfa_enabled ? 'MFA on' : 'No MFA'}</Chip></div>}</td>
+        <td>{u.created_at ? <Time v={u.created_at} /> : '–'}</td><td>{u.last_login_at ? <Time v={u.last_login_at} /> : <span className="muted">never</span>}</td>
+        <td>{!me && <div className="controls" style={{ flexWrap: 'nowrap' }}>
+          {u.mfa_enabled && <button className="btn" disabled={busy === u.username} onClick={() => act(u, 'mfa_reset', `Two-step verification removed for ${u.username}.`, { title: `Reset two-step verification for ${u.username}?`, text: 'Use this when they lost their phone and recovery codes. They are signed out everywhere and can set it up again.', button: 'Reset', tone: 'danger' })}>Reset MFA</button>}
+          {u.status === 'active' && <button className="btn" disabled={busy === u.username} onClick={() => act(u, 'sessions_revoke', `${u.username} was signed out everywhere.`, { title: `Sign ${u.username} out everywhere?`, text: 'Every session of this account ends now.', button: 'Sign out' })}>Sign out</button>}
+          {!u.builtin && <>
           {u.status !== 'active' && <button className="btn primary" disabled={busy === u.username} onClick={() => change(u, { status: 'active' }, `${u.username} can now sign in.`)}>{u.status === 'pending' ? 'Approve' : 'Enable'}</button>}
-          {u.status !== 'disabled' && <button className="btn danger" disabled={busy === u.username} onClick={() => change(u, { status: 'disabled' }, `${u.username} can no longer sign in.`, { title: `${u.status === 'pending' ? 'Decline' : 'Disable'} ${u.username}?`, text: 'They will not be able to sign in. You can enable the account later.', button: u.status === 'pending' ? 'Decline' : 'Disable', tone: 'danger' })}>{u.status === 'pending' ? 'Decline' : 'Disable'}</button>}</div>}</td></tr>;
+          {u.status !== 'disabled' && <button className="btn danger" disabled={busy === u.username} onClick={() => change(u, { status: 'disabled' }, `${u.username} can no longer sign in.`, { title: `${u.status === 'pending' ? 'Decline' : 'Disable'} ${u.username}?`, text: 'They will not be able to sign in. You can enable the account later.', button: u.status === 'pending' ? 'Decline' : 'Disable', tone: 'danger' })}>{u.status === 'pending' ? 'Decline' : 'Disable'}</button>}</>}</div>}</td></tr>;
     })}</tbody></table></div></Card>
-    <p className="small muted" style={{ marginTop: 12 }}>Built-in accounts come from DASHBOARD_ADMIN_PASSWORD and DASHBOARD_ANALYST_PASSWORD in .env. New sign-ups start as viewers and cannot sign in until approved here.</p>
+    <p className="small muted" style={{ marginTop: 12 }}>Built-in accounts come from DASHBOARD_ADMIN_PASSWORD and DASHBOARD_ANALYST_PASSWORD in .env. New sign-ups start as viewers and cannot sign in until approved here. SSO accounts get their role from the identity provider's groups.</p>
   </>;
 }
 

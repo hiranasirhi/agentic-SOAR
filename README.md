@@ -60,8 +60,8 @@ agents / orchestrator + VMs). It now runs on **one host** from a single
    .\stop.ps1                 # stop (data kept) | .\stop.ps1 -Wipe for a clean slate
    ```
 4. **Check**
+   - **Dashboard: https://localhost** (Caddy, HTTPS; see [docs/TLS_DEPLOYMENT.md](docs/TLS_DEPLOYMENT.md)). Direct, local only: http://localhost:8001 (API docs at `/docs`).
    - Orchestrator: http://localhost:8000/docs
-   - **Dashboard: http://localhost:8001** (API docs at `/docs`)
    - Status of everything: `GET http://localhost:8001/api/status`
 5. **Smoke test without the VMs**
    - With `pip install kafka-python`, run `python tools\mock_producer.py`. It publishes alerts to `raw-alerts` through `localhost:9092`.
@@ -114,6 +114,9 @@ agents / orchestrator + VMs). It now runs on **one host** from a single
 | Never block private IPs | `shared/lab.py: block_policy()`. Private ranges are refused unless `ALLOW_PRIVATE_IP_BLOCKING=true`, which is needed in the lab because the attacker VM is private. `PROTECTED_IPS` and every VM in `VM_INVENTORY` are **never** blockable. |
 | Never disable an account with null TI | Response skips and flags `escalate` when `ti_confidence` is null or < 0.5. |
 | Human approval | PostgreSQL approval record, checked by the dispatcher and again by the agent, which runs only the approved parameters. |
+| Approval for severity ≥ 9 or a privileged account | `shared/plan_policy.py`, applied by the orchestrator to every plan whatever the model wrote. The model can also not lower the severity or add unknown agents. |
+| Never disable protected accounts or kill system processes | `shared/action_policy.py`: built-in list plus `PROTECTED_ACCOUNTS` / `PROTECTED_PROCESSES`; names are validated before any shell, cmd.exe or LDAP sees them. |
+| Alert data is data, not instructions | `shared/untrusted.py` fences incident data in every LLM prompt and flags injection attempts; see [docs/PROMPT_INJECTION_SECURITY.md](docs/PROMPT_INJECTION_SECURITY.md). |
 
 An action refused by policy, or one that doesn't apply (for example UFW on a Windows host), is reported as **skipped**, not failed.
 
@@ -142,9 +145,10 @@ served by the FastAPI `dashboard-api` container, so Docker needs no Node.js.
 - **Roles:** administrator (everything), analyst (approve/reject, notes, ownership, false alarms), viewer (read-only).
   The built-in `admin` and `analyst` users come from `DASHBOARD_ADMIN_PASSWORD` / `DASHBOARD_ANALYST_PASSWORD`;
   with both empty there is no login, and nobody can approve or reject.
-- **Sessions** are signed with `DASHBOARD_SESSION_SECRET` (set a long random value). Passwords of sign-up accounts are stored as scrypt hashes.
+- **Sessions** are stored in PostgreSQL and signed with `DASHBOARD_SESSION_SECRET` (set a long random value): they expire (`SESSION_MAX_HOURS`, `SESSION_IDLE_MINUTES`) and can be revoked. Passwords of sign-up accounts are stored as scrypt hashes.
+- **Two-step verification (TOTP) and single sign-on (OpenID Connect)**: see [docs/SSO_AND_MFA.md](docs/SSO_AND_MFA.md). Each user manages MFA and sessions on *Account security* (shield icon in the sidebar).
   Sign-in and sign-up are rate-limited per client and globally; sign-ins, account changes, decisions and report downloads go to `audit_log`.
-- **Other machines:** it only answers on this machine until you set `DASHBOARD_BIND=0.0.0.0`. Set the passwords first.
+- **Other machines:** reach it through the HTTPS proxy (`PROXY_BIND`, `PROTEGO_HOSTNAME`, `CADDY_TLS`). Keep `DASHBOARD_BIND=127.0.0.1`.
 - **Scripts:** POST requests to `/api/...` need the header `X-Protego: 1`.
 - **Changing the UI:** `cd services/dashboard_api/frontend && npm install && npm run build`, then rebuild `dashboard-api`.
 
@@ -168,11 +172,15 @@ served by the FastAPI `dashboard-api` container, so Docker needs no Node.js.
 | PDF report | `GET /api/incidents/{id}/report.pdf` |
 | Ownership | `GET /api/assignees`, `POST /api/incidents/{id}/assign` |
 | Accounts | `GET /api/session`, `POST /api/login`, `POST /api/register`, `POST /api/logout`, `GET /api/users`, `POST /api/users/{username}` (admin) |
+| MFA | `POST /api/mfa/verify`, `GET /api/mfa/status`, `POST /api/mfa/enroll`, `POST /api/mfa/confirm`, `POST /api/mfa/recovery`, `POST /api/mfa/disable`, `POST /api/users/{username}/mfa_reset` (admin) |
+| Sessions | `GET /api/account/sessions`, `POST /api/account/sessions/revoke`, `POST /api/users/{username}/sessions_revoke` (admin) |
+| Single sign-on | `GET /api/auth/oidc/start?next=`, `GET /api/auth/oidc/callback` |
+| Integrations and backups | `GET /api/integrations` (TheHive health, Slack, last backup) |
 | Audit log | `GET /api/audit` (admin) |
 
 ## TheHive and Slack
 
-Set `THEHIVE_URL`, `THEHIVE_API_KEY` and `SLACK_WEBHOOK_URL` in `.env` (never in code).
+Set `THEHIVE_URL`, `THEHIVE_API_KEY` and `SLACK_WEBHOOK_URL` in `.env` (never in code). Check TheHive with `docker compose exec notification python -m shared.thehive_check`; errors are classified (unreachable, authentication, licence, permission, …) and shown on the System page. See [docs/THEHIVE_INTEGRATION.md](docs/THEHIVE_INTEGRATION.md).
 
 - Every service writes events to the `notification_events` table. The notification agent delivers them and retries after an outage, so an outage never blocks an incident. The same event is never stored twice.
 - **TheHive:** one case per confirmed incident (`thehive_cases`), updated at every step. The version is detected first (5 or 4) and the matching case format is used.
@@ -194,14 +202,41 @@ The harness switches modes itself:
 - It stops the orchestrator and starts `baseline-dispatcher`, which answers under the same `orchestrator` hostname.
 - It pauses the watchdog's orchestrator check while in baseline mode.
 
+## Security and operations
+
+| Topic | Document |
+|---|---|
+| Tests and CI (pytest, Vitest, GitHub Actions) | [docs/TESTING.md](docs/TESTING.md) |
+| HTTPS reverse proxy, headers, service boundaries | [docs/TLS_DEPLOYMENT.md](docs/TLS_DEPLOYMENT.md) |
+| Sessions, MFA, single sign-on, break-glass access | [docs/SSO_AND_MFA.md](docs/SSO_AND_MFA.md) |
+| Prompt-injection threat model, guardrails and test results | [docs/PROMPT_INJECTION_SECURITY.md](docs/PROMPT_INJECTION_SECURITY.md) |
+| PostgreSQL and ChromaDB backups, restore | [docs/BACKUP_AND_RESTORE.md](docs/BACKUP_AND_RESTORE.md) |
+| TheHive connection, licence, health check | [docs/THEHIVE_INTEGRATION.md](docs/THEHIVE_INTEGRATION.md) |
+| Logo files | [docs/LOGO_ASSETS.md](docs/LOGO_ASSETS.md) |
+
+## Testing
+
+```bash
+python -m pytest                                   # backend (set TEST_POSTGRES_DSN for the database tests)
+cd services/dashboard_api/frontend && npm test     # frontend
+python -m security.prompt_injection.run            # prompt-injection suite (mock adversary)
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs all three, plus lint, a Compose check, a tracked-secrets check and a dependency audit. Details: [docs/TESTING.md](docs/TESTING.md).
+
 ## Repository layout
 
 ```
 docker-compose.yml        the whole platform
 .env.example              every setting, documented
 database/init.sql         idempotent schema (re-applied by db-migrate on every start)
-shared/                   settings (env), constants, models, lab inventory + IP policy
+shared/                   settings (env), constants, models, lab inventory + IP policy,
+                          sessions, prompt-injection guardrails (untrusted, plan_policy, action_policy)
 services/<service>/       one folder per container; all images build from the repo root
+services/backup/          scheduled PostgreSQL + ChromaDB backups, restore tool
+deploy/                   Caddy (HTTPS) config, certificate folder, Keycloak realm script
+security/prompt_injection/  attack scenarios and the evaluation harness
+tests/                    backend test suite (pytest)
 scripts/                  ChromaDB seeding + diagnostics
 tools/                    mock producers, evaluation harness, baseline dispatcher
 ```

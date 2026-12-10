@@ -33,6 +33,7 @@ sys.path.insert(0, "/app")
 
 from shared import settings
 from shared.notifications import emit
+from shared.action_policy import process_policy
 from shared.lab import find_vm, find_vm_for_target, load_inventory, ssh_exec
 
 VERIFY_INTERVAL_SECONDS = settings.env_int("VERIFY_INTERVAL_SECONDS", default=10)
@@ -177,7 +178,11 @@ def reapply(row: dict, expected: dict) -> str:
             return f"ufw rule re-applied on {vm['name']}: {'ok' if ok else out.strip()[:120]}"
     elif check_type == "process_killed":
         vm = resolve_vm(target, expected)
-        pid, name = expected.get("pid"), expected.get("process_name")
+        # expected_state is data from the database: validate it again before a shell sees it
+        allowed, why, clean = process_policy({"pid": expected.get("pid"), "process_name": expected.get("process_name")})
+        if not allowed:
+            return f"process kill not re-applied ({why}) - escalation only"
+        pid, name = clean.get("pid"), clean.get("process_name")
         if vm:
             if vm.get("os") == "windows":
                 cmd = f"taskkill /F /PID {pid}" if pid else f"taskkill /F /IM {name}"

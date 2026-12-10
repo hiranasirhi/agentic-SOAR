@@ -18,6 +18,7 @@ from langchain_ollama import OllamaLLM
 from dotenv import load_dotenv
 
 from shared import settings
+from shared import untrusted
 from shared.notifications import emit
 from shared.learning_log import record as log_learning, timer
 
@@ -661,11 +662,12 @@ class LearningAgent:
         prompt = f"""
 Generate a brief post-mortem report for this security incident.
 
+{untrusted.SYSTEM_RULES}
 Incident:
-{json.dumps(incident, indent=2, default=str)}
+{untrusted.fence(incident, "incident")}
 
 Agent actions:
-{json.dumps(agent_actions, indent=2, default=str)}
+{untrusted.fence(agent_actions, "agent_actions")}
 
 Include:
 1. What happened (2-3 sentences)

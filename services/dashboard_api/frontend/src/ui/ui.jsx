@@ -1,7 +1,7 @@
 import { Fragment } from 'react';
 import { ago, when, words, band, taskMeta, STATUS, APPROVAL_CHIP, HOURS, enc } from '../lib/api.js';
 import { useCountUp } from '../lib/hooks.js';
-import { IconBox } from './icons.jsx';
+import { Icon } from './icons.jsx';
 
 export const Chip = ({ children, tone = '', title }) => <span className={`chip ${tone}`} title={title}>{children}</span>;
 export const Sev = ({ s }) => <span className={`sev ${band(s ?? 0)}`} title={`Severity ${s ?? '?'} of 10`}>{s ?? '?'}</span>;
@@ -18,12 +18,17 @@ export function Head({ title, sub, children }) {
 export function Card({ title, extra, className = '', children, style }) {
   return <section className={`card ${className}`} style={style}>{(title || extra) && <div className="card-h">{title && <h2>{title}</h2>}{extra}</div>}{children}</section>;
 }
-export function Kpi({ label, value, sub, icon, href, lead, tone = '', iconTone = '', className = 'c3' }) {
+/** Several headline figures in one panel, separated by dividers. */
+export function Stats({ items }) {
+  return <div className="stats stagger" style={{ '--n': items.length }}>{items.map(it => <Stat key={it.label} {...it} />)}</div>;
+}
+function Stat({ label, value, sub, href, tone = '', lead, dot }) {
   const shown = useCountUp(value);
   const Tag = href ? 'a' : 'div';
-  return <Tag className={`card kpi ${className} ${lead ? 'lead' : ''}`} href={href}>
-    <div className="label">{label}</div><div className={`value num ${tone}`}>{shown ?? '–'}</div><div className="sub">{sub}</div>
-    {icon && <IconBox name={icon} tone={iconTone} />}
+  return <Tag className={`stat-i ${lead ? 'lead' : ''}`} href={href}>
+    <div className="label">{dot && <span className={`dot-s ${dot}`} />}{label}</div>
+    <div className={`value num ${tone}`}>{shown ?? '–'}</div>{sub && <div className="sub">{sub}</div>}
+    {href && <Icon name="arrow" size={14} className="go" />}
   </Tag>;
 }
 export function HoursSelect({ value, onChange }) {

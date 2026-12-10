@@ -15,6 +15,9 @@
 # Layer 4  agents   : triage, investigation, response, containment,
 #                     notification, learning
 # Layer 5  healing  : watchdog, verification ; dashboard-api (port 8001)
+# Edge / ops        : proxy (Caddy, HTTPS on 443, HTTP->HTTPS on 80),
+#                     backup (daily PostgreSQL + ChromaDB backups),
+#                     keycloak (optional SSO: --profile sso)
 # =====================================================================
 
 name: protego
@@ -82,7 +85,7 @@ services:
       zookeeper:
         condition: service_healthy
     ports:
-      - "9092:9092"
+      - "${KAFKA_BIND:-127.0.0.1}:9092:9092"     # host tools only; containers use kafka:29092
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -183,7 +186,7 @@ services:
     container_name: ollama
     profiles: ["ollama"]
     ports:
-      - "11434:11434"
+      - "${OLLAMA_BIND:-127.0.0.1}:11434:11434"
     volumes:
       - ollama-data:/root/.ollama
     restart: unless-stopped
@@ -373,9 +376,18 @@ services:
     build: { context: ., dockerfile: services/dashboard_api/Dockerfile }
     container_name: dashboard-api
     ports:
+      # direct HTTP access for local development; users should go through proxy (HTTPS)
       - "${DASHBOARD_BIND:-127.0.0.1}:8001:8001"
     environment:
       <<: *app-env
+      # Proxy headers (scheme, client IP) are trusted only from the Docker networks
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     depends_on:
       kafka:
         condition: service_healthy
@@ -383,6 +395,96 @@ services:
         condition: service_healthy
       db-migrate:
         condition: service_completed_successfully
+
+  # -------------------------------------------------------------------
+  # Edge: HTTPS reverse proxy (docs/TLS_DEPLOYMENT.md)
+  # -------------------------------------------------------------------
+  proxy:
+    image: caddy:2.8-alpine
+    container_name: protego-proxy
+    restart: unless-stopped
+    ports:
+      - "${PROXY_BIND:-127.0.0.1}:${PROXY_HTTP_PORT:-80}:80"
+      - "${PROXY_BIND:-127.0.0.1}:${PROXY_HTTPS_PORT:-443}:443"
+    environment:
+      PROTEGO_HOSTNAME: ${PROTEGO_HOSTNAME:-localhost}
+      CADDY_TLS: ${CADDY_TLS:-internal}
+      HSTS_MAX_AGE: ${HSTS_MAX_AGE:-0}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/certs:/certs:ro          # only used when CADDY_TLS names certificate files
+      - caddy-data:/data                  # private CA / ACME certificates (never in git)
+      - caddy-config:/config
+    depends_on:
+      dashboard-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # -------------------------------------------------------------------
+  # Ops: backups of PostgreSQL and ChromaDB (docs/BACKUP_AND_RESTORE.md)
+  # Only the variables it needs - not the whole .env.
+  # -------------------------------------------------------------------
+  backup:
+    build: { context: ., dockerfile: services/backup/Dockerfile }
+    image: protego-backup:latest
+    container_name: protego-backup
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-soar_db}
+      POSTGRES_USER: ${POSTGRES_USER:-soar_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      REDIS_HOST: redis
+      BACKUP_TOKEN: ${BACKUP_TOKEN:-}
+      BACKUP_TIME: ${BACKUP_TIME:-02:30}
+      BACKUP_ON_START: ${BACKUP_ON_START:-false}
+      BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY:-7}
+      BACKUP_KEEP_WEEKLY: ${BACKUP_KEEP_WEEKLY:-4}
+      BACKUP_KEEP_MONTHLY: ${BACKUP_KEEP_MONTHLY:-6}
+      TZ: UTC
+    volumes:
+      # a named volume by default; set BACKUP_HOST_DIR to a host or NAS path to keep sets elsewhere
+      - ${BACKUP_HOST_DIR:-backup-data}:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # -------------------------------------------------------------------
+  # Optional: self-hosted identity provider for SSO/MFA (docs/SSO_AND_MFA.md)
+  #   docker compose --profile sso up -d keycloak
+  # start-dev is for the lab; see the doc for a production configuration.
+  # -------------------------------------------------------------------
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: protego-keycloak
+    profiles: ["sso"]
+    restart: unless-stopped
+    command:
+      - start-dev
+      - --http-port=8080
+      - --hostname=${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}
+      - --hostname-backchannel-dynamic=true
+      - --health-enabled=true
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-}
+    ports:
+      - "${KEYCLOAK_BIND:-127.0.0.1}:8180:8080"
+    volumes:
+      - keycloak-data:/opt/keycloak/data
 
   # -------------------------------------------------------------------
   # Tools (docker compose --profile tools ...) - see tools/run-tools.ps1
@@ -435,3 +537,7 @@ volumes:
   chromadb-data:
   poller-state:
   ollama-data:
+  caddy-data:
+  caddy-config:
+  backup-data:
+  keycloak-data:

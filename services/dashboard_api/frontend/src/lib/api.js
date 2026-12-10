@@ -53,11 +53,11 @@ export const pct = (a, b) => b ? `${Math.round(a / b * 100)}%` : '–';
 export const enc = encodeURIComponent;
 
 export const TASK = {
-  completed: ['Completed', 'ok', '#36d69a'], running: ['Running', 'run', '#2ee6c1'], pending: ['Pending', 'warn', '#f5a524'],
-  failed: ['Failed', 'bad', '#ff5d6c'], held: ['Stopped by approval', '', '#9a8cf0'],
-  skipped: ['Skipped for safety', '', '#6f8a85'], cancelled: ['Cancelled', '', '#4a625e'],
+  completed: ['Completed', 'ok', 'var(--ok)'], running: ['Running', 'run', 'var(--aqua)'], pending: ['Pending', 'warn', 'var(--warn)'],
+  failed: ['Failed', 'bad', 'var(--bad)'], held: ['Stopped by approval', '', 'var(--violet)'],
+  skipped: ['Skipped for safety', '', '#8a8f94'], cancelled: ['Cancelled', '', 'var(--base)'],
 };
-export const taskMeta = s => TASK[s] ?? [words(s), '', '#6f8a85'];
+export const taskMeta = s => TASK[s] ?? [words(s), '', '#8a8f94'];
 export const STATUS = { open: ['Open', 'warn'], dispatched: ['Agents working', 'run'], closed: ['Closed', 'ok'], learned: ['Closed and learned', 'ok'] };
 export const APPROVAL_CHIP = { pending: ['Waiting for analyst', 'warn'], approved: ['Approved', 'ok'], rejected: ['Rejected', 'bad'], timeout: ['Timed out', 'bad'] };
 export const SEV = [['critical', 'Critical (9–10)', 'var(--critical)', ''], ['medium', 'Medium–high (4–8)', 'var(--medium)', '7 4'], ['low', 'Low (1–3)', 'var(--low)', '2 4']];

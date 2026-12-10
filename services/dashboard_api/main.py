@@ -19,6 +19,7 @@ Panels (proposal §7.5.3):
   platform status ........... GET  /api/status
 """
 
+import hmac
 import json
 import os
 import sys
@@ -34,7 +35,7 @@ import redis
 import requests
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -45,7 +46,10 @@ from shared.notifications import emit
 from shared.constants import AGENT_HEARTBEAT_TTL, ALL_AGENTS, APPROVAL_GATED_AGENTS, REDIS_AGENT_HEARTBEAT
 
 import auth
+import mfa
+import oidc
 from shared import session as shared_session
+from shared import thehive_client
 import gui
 import live
 import report
@@ -83,6 +87,25 @@ class Note(BaseModel):
 class Login(BaseModel):
     username: str = Field(max_length=64)
     password: str = Field(max_length=256)
+
+
+class MfaCode(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(default="", max_length=12)
+    recovery_code: str = Field(default="", max_length=24)
+
+
+class MfaDisable(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(default="", max_length=256)
+    code: str = Field(default="", max_length=12)
+    recovery_code: str = Field(default="", max_length=24)
+
+
+class RevokeSessions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: Optional[str] = Field(default=None, max_length=64)
+    all_others: bool = False
 
 
 class Register(BaseModel):
@@ -508,29 +531,177 @@ def metrics_summary(days: int = 7):
 # GUI: session, overview, agents, verification, live data
 # ============================================================
 
-def _profile(user):
+def _profile(user, method=None):
     if not user:
         return None
-    row = query("SELECT display_name, email FROM dashboard_users WHERE username = %s", (user,), one=True) or {}
+    row = query("SELECT display_name, email, auth_source FROM dashboard_users WHERE username = %s", (user,), one=True) or {}
+    source = row.get("auth_source") or "local"
+    role = auth.current_role_of(user)
+    enrolled = mfa.enabled(user) if auth.ENABLED and source == "local" else False
     return {"name": user, "display_name": row.get("display_name") or user.capitalize(),
-            "role": auth.current_role_of(user), "can_approve": shared_session.is_approver(user) if auth.ENABLED else True,
-            "builtin": user in auth.USERS or not auth.ENABLED}
+            "role": role, "can_approve": shared_session.is_approver(user) if auth.ENABLED else True,
+            "builtin": user in auth.USERS or not auth.ENABLED, "auth_source": source,
+            "mfa_enabled": enrolled, "session_method": method,
+            "mfa_setup_required": method == "setup"}
 
 
 @app.get("/api/session")
 def session(request: Request):
-    user = auth.current_user(request)
-    return {"login_required": auth.ENABLED, "user": user, "profile": _profile(user),
-            "signup": shared_session.signup_mode() if auth.ENABLED else "off"}
+    s = auth.current_session(request)
+    user = s["user"] if s else None
+    return {"login_required": auth.ENABLED, "user": user, "profile": _profile(user, s["method"] if s else None),
+            "signup": shared_session.signup_mode() if auth.ENABLED and auth.LOCAL_ENABLED else "off",
+            "local_login": auth.LOCAL_ENABLED or auth.BREAK_GLASS,
+            "break_glass": not auth.LOCAL_ENABLED and auth.BREAK_GLASS,
+            "oidc": {"enabled": oidc.configured(), "label": oidc.LABEL} if auth.ENABLED else {"enabled": False},
+            "mfa_required_roles": sorted(mfa.required_roles())}
+
+
+def _start_session(request: Request, response: Response, user: str, method: str, id_token: str = ""):
+    token = shared_session.issue(user, method, auth.client_ip(request), auth.user_agent(request),
+                                 idp_token_enc=mfa.seal(id_token))
+    response.set_cookie(auth.COOKIE, token, httponly=True, samesite="strict", max_age=auth.SESSION_SECONDS,
+                        secure=auth.secure_cookie(request), path="/")
+    response.delete_cookie(auth.MFA_COOKIE, path="/api/mfa")
+    return {"user": user, "profile": _profile(user, method)}
 
 
 @app.post("/api/login")
 def login(body: Login, request: Request, response: Response):
     if not auth.ENABLED:
         raise HTTPException(status_code=409, detail="Sign-in is not set up on this server; the dashboard is open.")
-    token, user = auth.login(body.username, body.password, auth.client_ip(request))
-    response.set_cookie(auth.COOKIE, token, httponly=True, samesite="strict", max_age=auth.SESSION_SECONDS)
-    return {"user": user, "profile": _profile(user)}
+    step, user = auth.login(body.username, body.password, auth.client_ip(request))
+    if step == "mfa":
+        response.set_cookie(auth.MFA_COOKIE, auth.pending_token(user), httponly=True, samesite="strict",
+                            max_age=auth.MFA_PENDING_SECONDS, secure=auth.secure_cookie(request), path="/api/mfa")
+        return {"mfa_required": True}
+    return _start_session(request, response, user, "setup" if step == "setup" else "pwd")
+
+
+@app.post("/api/mfa/verify")
+def mfa_verify(body: MfaCode, request: Request, response: Response):
+    user, nonce = auth.pending_user(request.cookies.get(auth.MFA_COOKIE) or "")
+    if not user:
+        raise HTTPException(status_code=401, detail="Your sign-in has expired. Enter your password again.")
+    auth.check_mfa(user, body.code, body.recovery_code, auth.client_ip(request), action="sign_in_mfa")
+    auth.use_pending(nonce)
+    return _start_session(request, response, user, "mfa")
+
+
+@app.get("/api/mfa/status")
+def mfa_status(request: Request):
+    s = auth.current_session(request)
+    return {**mfa.status(s["user"]), "required": shared_session.role(s["user"]) in mfa.required_roles(),
+            "available": _profile(s["user"])["auth_source"] == "local"}
+
+
+def _local_only(user):
+    if _profile(user)["auth_source"] != "local":
+        raise HTTPException(status_code=409, detail="This account signs in with SSO; MFA is managed by your identity provider.")
+
+
+@app.post("/api/mfa/enroll")
+def mfa_enroll(request: Request):
+    user = auth.current_session(request)["user"]
+    _local_only(user)
+    try:
+        data = mfa.begin_enrolment(user)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    auth.audit(user, "mfa_enrolment_started", ip=auth.client_ip(request))
+    return data
+
+
+@app.post("/api/mfa/confirm")
+def mfa_confirm(body: MfaCode, request: Request, response: Response):
+    s = auth.current_session(request)
+    _local_only(s["user"])
+    try:
+        codes = mfa.confirm_enrolment(s["user"], body.code)
+    except ValueError as e:
+        auth.audit(s["user"], "mfa_enabled", outcome="failed", detail="wrong first code", ip=auth.client_ip(request))
+        raise HTTPException(status_code=400, detail=str(e))
+    auth.audit(s["user"], "mfa_enabled", ip=auth.client_ip(request))
+    # Other sessions were opened without MFA: end them; this one is upgraded.
+    shared_session.revoke_user(s["user"], "mfa_enabled")
+    out = _start_session(request, response, s["user"], "mfa")
+    return {**out, "recovery_codes": codes}
+
+
+@app.post("/api/mfa/recovery")
+def mfa_new_recovery(body: MfaCode, request: Request):
+    user = auth.current_user(request)
+    auth.check_mfa(user, body.code, "", auth.client_ip(request), action="mfa_recovery_reset")
+    return {"recovery_codes": mfa.regenerate_recovery(user)}
+
+
+@app.post("/api/mfa/disable")
+def mfa_disable(body: MfaDisable, request: Request):
+    """Needs the password (local accounts) AND a current code or recovery code."""
+    user, ip = auth.current_user(request), auth.client_ip(request)
+    _local_only(user)
+    if shared_session.role(user) in mfa.required_roles():
+        raise HTTPException(status_code=409, detail="Your role must use MFA on this server; it cannot be turned off.")
+    expected = auth.USERS.get(user)
+    row = None if expected is not None else query("SELECT password_hash FROM dashboard_users WHERE username = %s", (user,), one=True)
+    ok = (hmac.compare_digest(body.password.encode(), expected.encode()) if expected is not None
+          else bool(row) and shared_session.check_password(body.password, row["password_hash"]))
+    if not ok:
+        auth.audit(user, "mfa_disabled", outcome="failed", detail="wrong password", ip=ip)
+        raise HTTPException(status_code=401, detail="Wrong password.")
+    auth.check_mfa(user, body.code, body.recovery_code, ip, action="mfa_disable_check")
+    mfa.disable(user)
+    auth.audit(user, "mfa_disabled", ip=ip)
+    return {"ok": True}
+
+
+@app.get("/api/auth/oidc/start")
+def oidc_start(request: Request, next: str = ""):
+    if not (auth.ENABLED and oidc.configured()):
+        return RedirectResponse("/#/signin?error=sso_off", status_code=302)
+    try:
+        url, cookie = oidc.start(auth.STATE_KEY, next)
+    except oidc.OIDCError as e:
+        auth.audit(None, "sso_sign_in", outcome="failed", detail=e.detail, ip=auth.client_ip(request))
+        return RedirectResponse(f"/#/signin?error=sso_{e.code}", status_code=302)
+    r = RedirectResponse(url, status_code=302)
+    # Lax: the provider sends the browser back with a top-level GET.
+    r.set_cookie(oidc.COOKIE, cookie, httponly=True, samesite="lax", max_age=oidc.COOKIE_SECONDS,
+                 secure=auth.secure_cookie(request), path="/api/auth/oidc")
+    return r
+
+
+@app.get("/api/auth/oidc/callback")
+def oidc_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    ip = auth.client_ip(request)
+
+    def fail(code_, detail=""):
+        auth.audit(None, "sso_sign_in", outcome="failed", detail=detail or code_, ip=ip)
+        r = RedirectResponse(f"/#/signin?error=sso_{code_}", status_code=302)
+        r.delete_cookie(oidc.COOKIE, path="/api/auth/oidc")
+        return r
+
+    if not (auth.ENABLED and oidc.configured()):
+        return fail("off")
+    if error:
+        return fail("denied", f"provider returned error {error[:60]}")
+    try:
+        claims = oidc.finish(auth.STATE_KEY, request.cookies.get(oidc.COOKIE) or "", code, state)
+    except oidc.OIDCError as e:
+        return fail(e.code, e.detail)
+    role = oidc.map_role(claims)
+    who = claims.get("preferred_username") or claims["sub"]
+    if not role:
+        return fail("no_role", f"{who}: no PROTEGO group in claim {oidc.ROLE_CLAIM}")
+    try:
+        user = auth.sso_account(claims, role, ip)
+    except HTTPException as e:
+        return fail(str(e.detail), f"{who}: {e.detail}")
+    auth.audit(user, "sso_sign_in", detail=f"role {role} mapped from {oidc.ROLE_CLAIM}", ip=ip)
+    r = RedirectResponse("/" + (claims["_next"] or "#/dashboard"), status_code=302)
+    _start_session(request, r, user, "sso", id_token=claims.get("_id_token") or "")
+    r.delete_cookie(oidc.COOKIE, path="/api/auth/oidc")
+    return r
 
 
 @app.post("/api/register", status_code=201)
@@ -543,11 +714,53 @@ def register(body: Register, request: Request):
 
 @app.post("/api/logout")
 def logout(request: Request, response: Response):
-    user = auth.current_user(request)
-    if user and auth.ENABLED:
-        auth.audit(user, "sign_out", ip=auth.client_ip(request))
-    response.delete_cookie(auth.COOKIE)
-    return {"ok": True}
+    s = auth.current_session(request) if auth.ENABLED else None
+    out = {"ok": True}
+    if s:
+        hint = ""
+        if s["method"] == "sso":
+            try:
+                hint = mfa.unseal(shared_session.idp_token(s["sid"]))
+            except Exception as e:
+                print(f"[auth] could not read the SSO token: {type(e).__name__}")
+        try:
+            shared_session.revoke(s["sid"], "signed_out")
+        except Exception as e:
+            print(f"[auth] could not revoke session: {type(e).__name__}")
+        auth.audit(s["user"], "sign_out", ip=auth.client_ip(request))
+        if s["method"] == "sso" and oidc.configured():
+            out["logout_url"] = oidc.logout_url(hint)
+    response.delete_cookie(auth.COOKIE, path="/")
+    response.delete_cookie(auth.MFA_COOKIE, path="/api/mfa")
+    return out
+
+
+@app.get("/api/account/sessions")
+def my_sessions(request: Request):
+    s = auth.current_session(request)
+    rows = shared_session.sessions_of(s["user"])
+    for r in rows:
+        r["current"] = r["session_id"] == s["sid"]
+        r["session_id"] = r["session_id"][:12]  # enough to pick one; the full id stays secret
+    return {"sessions": rows}
+
+
+@app.post("/api/account/sessions/revoke")
+def revoke_my_sessions(body: RevokeSessions, request: Request):
+    s = auth.current_session(request)
+    if body.all_others:
+        n = shared_session.revoke_user(s["user"], "revoked_by_user", except_sid=s["sid"])
+    elif body.session_id:
+        row = query("""SELECT session_id FROM user_sessions WHERE username = %s AND revoked_at IS NULL
+                       AND LEFT(session_id, 12) = %s""", (s["user"], body.session_id[:12]), one=True)
+        if not row:
+            raise HTTPException(status_code=404, detail="No such session.")
+        shared_session.revoke(row["session_id"], "revoked_by_user")
+        n = 1
+    else:
+        raise HTTPException(status_code=422, detail="Give session_id or all_others.")
+    auth.audit(s["user"], "sessions_revoked", detail=f"{n} session(s)", ip=auth.client_ip(request))
+    return {"revoked": n}
 
 
 # ---------------------------------------------------------------- accounts (admin)
@@ -555,9 +768,15 @@ def logout(request: Request, response: Response):
 def list_users():
     builtin = [{"username": u, "display_name": u.capitalize(), "role": auth.session.BUILTIN_ROLES.get(u, "viewer"),
                 "status": "active", "builtin": True, "can_approve": u in shared_session.APPROVERS} for u in auth.USERS]
-    rows = query("""SELECT username, email, display_name, role, status, requested_note, created_at,
-                           decided_by, decided_at, last_login_at FROM dashboard_users
-                    ORDER BY (status = 'pending') DESC, created_at DESC""")
+    rows = query("""SELECT d.username, d.email, d.display_name, d.role, d.status, d.requested_note, d.created_at,
+                           d.decided_by, d.decided_at, d.last_login_at, d.auth_source,
+                           COALESCE(m.enabled, FALSE) AS mfa_enabled
+                    FROM dashboard_users d LEFT JOIN user_mfa m ON m.username = d.username
+                    ORDER BY (d.status = 'pending') DESC, d.created_at DESC""")
+    mfa_builtin = {r["username"]: r["enabled"] for r in query(
+        "SELECT username, enabled FROM user_mfa WHERE username = ANY(%s)", (list(auth.USERS),))}
+    for b in builtin:
+        b.update(auth_source="builtin", mfa_enabled=bool(mfa_builtin.get(b["username"])))
     for r in rows:
         r.update(builtin=False, can_approve=r["status"] == "active" and r["role"] in ("admin", "analyst"))
     return {"users": builtin + rows, "pending": sum(1 for r in rows if r["status"] == "pending")}
@@ -568,9 +787,11 @@ def change_user(username: str, body: AccountChange, request: Request):
     me = auth.current_user(request)
     if username in auth.USERS:
         raise HTTPException(status_code=409, detail="Built-in accounts are managed in .env, not here.")
-    row = query("SELECT username, role, status FROM dashboard_users WHERE username = %s", (username,), one=True)
+    row = query("SELECT username, role, status, auth_source FROM dashboard_users WHERE username = %s", (username,), one=True)
     if not row:
         raise HTTPException(status_code=404, detail="No such account.")
+    if row["auth_source"] == "oidc" and body.role is not None and body.role != row["role"]:
+        raise HTTPException(status_code=409, detail="This account's role comes from the identity provider's groups. Change it there.")
     if body.role is not None and body.role not in shared_session.ROLES:
         raise HTTPException(status_code=422, detail="Role must be admin, analyst or viewer.")
     if body.status is not None and body.status not in ("active", "disabled"):
@@ -581,9 +802,41 @@ def change_user(username: str, body: AccountChange, request: Request):
     query("""UPDATE dashboard_users SET role = %s, status = %s, decided_by = %s, decided_at = NOW()
              WHERE username = %s""", (role, status, me, username))
     shared_session.forget(username)
+    if role != row["role"] or status != row["status"]:
+        # A new role or a disabled account must not keep old sessions.
+        shared_session.revoke_user(username, "account_changed")
     auth.audit(me, "account_changed", username,
                detail=f"role {row['role']} -> {role}, status {row['status']} -> {status}", ip=auth.client_ip(request))
     return {"username": username, "role": role, "status": status}
+
+
+@app.post("/api/users/{username}/mfa_reset")
+def reset_user_mfa(username: str, request: Request):
+    """Admin recovery for a user who lost their authenticator and codes."""
+    me = auth.current_user(request)
+    if username == me:
+        raise HTTPException(status_code=409, detail="Use Account security to change your own MFA.")
+    mfa.disable(username)
+    n = shared_session.revoke_user(username, "mfa_reset")
+    auth.audit(me, "mfa_reset", username, detail=f"MFA removed; {n} session(s) ended", ip=auth.client_ip(request))
+    return {"ok": True, "sessions_revoked": n}
+
+
+@app.post("/api/users/{username}/sessions_revoke")
+def revoke_user_sessions(username: str, request: Request):
+    me = auth.current_user(request)
+    n = shared_session.revoke_user(username, "revoked_by_admin")
+    auth.audit(me, "sessions_revoked", username, detail=f"{n} session(s)", ip=auth.client_ip(request))
+    return {"revoked": n}
+
+
+@app.get("/api/integrations")
+def integrations():
+    """Latest TheHive diagnosis (published by the Notification Agent) and Slack setup. No secrets."""
+    hive = redis_json(thehive_client.STATUS_KEY) or {"status": "unknown" if thehive_client.configured() else "not_configured",
+                                                    "configured": thehive_client.configured()}
+    return {"thehive": hive, "slack": {"configured": bool(settings.env("SLACK_WEBHOOK_URL"))},
+            "backup": redis_json("backup:status") or {"ok": None}}
 
 
 @app.get("/api/audit")

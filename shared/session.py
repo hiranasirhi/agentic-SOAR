@@ -12,6 +12,14 @@ Two kinds of account:
 
 Roles: admin (everything, manages users) > analyst (decides on response actions,
 writes notes) > viewer (read only).
+
+Sessions: a token is "subject|expires|session_id|method|signature". It is only
+valid while its user_sessions row is live: not revoked, not past its absolute
+lifetime (SESSION_MAX_HOURS) and used within SESSION_IDLE_MINUTES. Sign-out,
+an admin, a role change or disabling the account revokes rows; a revocation
+reaches every process within CACHE_SECONDS. method is pwd, mfa, sso or setup;
+"setup" tokens (MFA enrolment still required) are refused by verify() unless
+the caller explicitly allows them, so they can never approve an action.
 """
 
 import hashlib
@@ -23,7 +31,11 @@ import time
 
 from shared import settings
 
-SESSION_SECONDS = 12 * 3600
+SESSION_SECONDS = max(1, settings.env_int("SESSION_MAX_HOURS", default=12)) * 3600
+IDLE_SECONDS = max(5, settings.env_int("SESSION_IDLE_MINUTES", default=60)) * 60
+MAX_SESSIONS = max(1, settings.env_int("SESSION_MAX_PER_USER", default=5))
+METHODS = ("pwd", "mfa", "sso", "setup")
+TOUCH_SECONDS = 60
 CACHE_SECONDS = 10
 ROLES = ("admin", "analyst", "viewer")
 
@@ -123,39 +135,141 @@ def _db_key(name: str, password_hash: str) -> bytes:
     return hmac.new(_SECRET, f"user:{name}:{password_hash}".encode(), hashlib.sha256).digest()
 
 
+# ------------------------------------------------------------------ sessions
+_sess_cache, _sess_lock = {}, threading.Lock()
+
+
+def _pg(sql: str, params=(), one=False):
+    import psycopg2
+    import psycopg2.extras
+    conn = psycopg2.connect(settings.postgres_dsn(), connect_timeout=3)
+    try:
+        with conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(sql, params)
+            rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+    finally:
+        conn.close()
+    return (rows[0] if rows else None) if one else rows
+
+
+def _session_row(sid: str):
+    now = time.time()
+    with _sess_lock:
+        hit = _sess_cache.get(sid)
+        if hit and now - hit[0] < CACHE_SECONDS:
+            return hit[1]
+    try:
+        row = _pg("""SELECT username, auth_method, revoked_at, EXTRACT(EPOCH FROM expires_at) AS exp,
+                            EXTRACT(EPOCH FROM last_seen_at) AS seen FROM user_sessions WHERE session_id = %s""",
+                  (sid,), one=True)
+    except Exception:
+        return None  # cannot confirm the session: fail closed
+    with _sess_lock:
+        _sess_cache[sid] = (now, row)
+    return row
+
+
+def _drop_cached(sid=None):
+    with _sess_lock:
+        if sid:
+            _sess_cache.pop(sid, None)
+        else:
+            _sess_cache.clear()
+
+
+def revoke(sid: str, reason: str = "signed_out"):
+    _pg("UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = %s WHERE session_id = %s AND revoked_at IS NULL",
+        (reason[:40], sid))
+    _drop_cached(sid)
+
+
+def revoke_user(user: str, reason: str, except_sid: str = None) -> int:
+    rows = _pg("""UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = %s
+                  WHERE username = %s AND revoked_at IS NULL AND session_id <> COALESCE(%s, '')
+                  RETURNING session_id""", (reason[:40], user, except_sid))
+    _drop_cached()
+    return len(rows)
+
+
+def sessions_of(user: str) -> list:
+    return _pg("""SELECT session_id, auth_method, created_at, last_seen_at, expires_at, client_ip, user_agent
+                  FROM user_sessions WHERE username = %s AND revoked_at IS NULL AND expires_at > NOW()
+                    AND last_seen_at > NOW() - %s * INTERVAL '1 second'
+                  ORDER BY last_seen_at DESC""", (user, IDLE_SECONDS))
+
+
 # ------------------------------------------------------------------ tokens
-def _sign(key: bytes, subject: str, expires: str) -> str:
-    return hmac.new(key, f"{subject}|{expires}".encode(), hashlib.sha256).hexdigest()
+def _sign(key: bytes, *parts) -> str:
+    return hmac.new(key, "|".join(parts).encode(), hashlib.sha256).hexdigest()
 
 
-def issue(user: str) -> str:
-    expires = str(int(time.time() + SESSION_SECONDS))
-    if user in USERS:
-        return f"{user}|{expires}|{_sign(_KEYS[user], user, expires)}"
-    acct = _db_user(user)
-    if not acct:
+def _key_for(subject: str):
+    """(user, key) for a token subject, or (None, None)."""
+    if subject in USERS:
+        return subject, _KEYS[subject]
+    if subject.startswith("u:") and USERNAME_RE.match(subject[2:]):
+        acct = _db_user(subject[2:])
+        if acct:
+            return subject[2:], _db_key(subject[2:], acct["password_hash"])
+    return None, None
+
+
+def idp_token(sid: str) -> str:
+    """The encrypted IdP ID token stored with an SSO session ('' if none)."""
+    row = _pg("SELECT idp_token_enc FROM user_sessions WHERE session_id = %s", (sid,), one=True)
+    return (row or {}).get("idp_token_enc") or ""
+
+
+def issue(user: str, method: str = "pwd", ip: str = "", user_agent: str = "", idp_token_enc: str = "") -> str:
+    """New session for an already authenticated user."""
+    if method not in METHODS:
+        raise ValueError(method)
+    subject = user if user in USERS else f"u:{user}"
+    _, key = _key_for(subject)
+    if key is None:
         raise ValueError("no such active account")
-    subject = f"u:{user}"
-    return f"{subject}|{expires}|{_sign(_db_key(user, acct['password_hash']), subject, expires)}"
+    sid = secrets.token_urlsafe(24)
+    expires = str(int(time.time() + SESSION_SECONDS))
+    _pg("""INSERT INTO user_sessions (session_id, username, auth_method, expires_at, client_ip, user_agent, idp_token_enc)
+           VALUES (%s, %s, %s, to_timestamp(%s), %s, %s, %s)""",
+        (sid, user, method, int(expires), (ip or "")[:64], (user_agent or "")[:200], idp_token_enc or None))
+    # Keep at most MAX_SESSIONS live sessions per user (oldest go first).
+    _pg("""UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = 'session_limit'
+           WHERE session_id IN (SELECT session_id FROM user_sessions WHERE username = %s AND revoked_at IS NULL
+                                ORDER BY created_at DESC OFFSET %s)""", (user, MAX_SESSIONS))
+    _drop_cached()
+    return f"{subject}|{expires}|{sid}|{method}|{_sign(key, subject, expires, sid, method)}"
+
+
+def verify_full(token: str, allow_setup: bool = False):
+    """{user, sid, method} for a valid, live session, else None."""
+    parts = (token or "").split("|")
+    if len(parts) != 5 or not (parts[1].isascii() and parts[1].isdigit()) or time.time() > int(parts[1]):
+        return None
+    subject, expires, sid, method, sig = parts
+    if method not in METHODS or (method == "setup" and not allow_setup):
+        return None
+    user, key = _key_for(subject)
+    if key is None or not hmac.compare_digest(sig.encode(), _sign(key, subject, expires, sid, method).encode()):
+        return None
+    row = _session_row(sid)
+    now = time.time()
+    if (not row or row["username"] != user or row["revoked_at"] is not None or now > float(row["exp"])
+            or now - float(row["seen"]) > IDLE_SECONDS):
+        return None
+    if now - float(row["seen"]) > TOUCH_SECONDS:
+        try:
+            _pg("UPDATE user_sessions SET last_seen_at = NOW() WHERE session_id = %s", (sid,))
+            row["seen"] = now
+        except Exception:
+            pass
+    return {"user": user, "sid": sid, "method": method}
 
 
 def verify(token: str):
-    """User name for a valid token, else None."""
-    parts = (token or "").split("|")
-    if len(parts) != 3 or not (parts[1].isascii() and parts[1].isdigit()) or time.time() > int(parts[1]):
-        return None
-    subject, expires, sig = parts
-    if subject in USERS:
-        key, user = _KEYS[subject], subject
-    elif subject.startswith("u:") and USERNAME_RE.match(subject[2:]):
-        user = subject[2:]
-        acct = _db_user(user)
-        if not acct:
-            return None
-        key = _db_key(user, acct["password_hash"])
-    else:
-        return None
-    return user if hmac.compare_digest(sig.encode(), _sign(key, subject, expires).encode()) else None
+    """User name for a valid session token (never an enrolment-only one), else None."""
+    v = verify_full(token)
+    return v["user"] if v else None
 
 
 def role(user: str):

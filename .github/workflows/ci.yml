@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, "feature/**", dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-tests:
+    name: Backend tests (pytest + PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only-not-secret   # throw-away CI database
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_POSTGRES_DSN: host=localhost port=5432 user=postgres password=ci-only-not-secret dbname=postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements-test.txt
+            services/dashboard_api/requirements.txt
+            services/agents/requirements.txt
+      - run: pip install -r requirements-test.txt
+      - name: pytest
+        run: python -m pytest --junitxml=pytest-report.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pytest-report
+          path: pytest-report.xml
+
+  prompt-injection:
+    name: Prompt-injection suite (mock adversary)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/agents/requirements.txt
+      - run: pip install -r services/agents/requirements.txt
+      - name: Run all scenarios against a fully compromised (mock) model
+        run: python -m security.prompt_injection.run --out pi-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prompt-injection-report
+          path: pi-results/
+
+  frontend:
+    name: Frontend tests and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/dashboard_api/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: services/dashboard_api/frontend/package-lock.json
+      - run: npm ci
+      - name: Vitest
+        run: npm test
+      - name: Build bundle
+        run: npm run build
+      - name: Bundle was produced
+        run: test -s ../static/dist/app.js
+
+  lint:
+    name: Lint and static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - name: Whole repository - syntax errors and undefined names
+        run: ruff check --select E9,F63,F7,F82 --output-format github .
+      - name: Security modules and tests - all pyflakes rules
+        run: >-
+          ruff check --select F,E9 --output-format github tests security
+          shared/untrusted.py shared/plan_policy.py shared/action_policy.py shared/session.py
+          shared/thehive_client.py shared/thehive_check.py
+          services/dashboard_api/auth.py services/dashboard_api/mfa.py services/dashboard_api/oidc.py
+          services/backup services/orchestrator/chroma_backup.py services/verification/verification.py
+      - name: Docker Compose file is valid
+        run: cp .env.example .env && docker compose config -q && rm .env
+      - name: No secrets, keys or dumps are tracked
+        run: |
+          bad=$(git ls-files | grep -Ei '(^|/)\.env$|\.pem$|\.key$|\.p12$|\.pfx$|\.dump$|\.sql\.gz$|\.ndjson\.gz$|(^|/)backups/' || true)
+          if [ -n "$bad" ]; then echo "::error::Tracked files that must not be committed:"; echo "$bad"; exit 1; fi
+
+  dependencies:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      # Known and tracked (docs/TESTING.md, "Known findings"): kafka-python 2.0.6 is
+      # pinned across the pipeline services; the fix (2.3.2) needs a pipeline-wide
+      # upgrade and regression run. Remove these ignores when that is done.
+      - name: pip-audit
+        run: |
+          for f in services/dashboard_api/requirements.txt services/agents/requirements.txt; do
+            echo "== $f"
+            pip-audit -r "$f" --progress-spinner off \
+              --ignore-vuln PYSEC-2026-2190 --ignore-vuln PYSEC-2026-2191
+          done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: npm audit (runtime dependencies)
+        working-directory: services/dashboard_api/frontend
+        run: npm audit --omit=dev --audit-level=high

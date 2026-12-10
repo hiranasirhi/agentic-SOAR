@@ -5,13 +5,20 @@
   "description": "PROTEGO website and SOC dashboard (React). Built into ../static/dist by esbuild.",
   "scripts": {
     "build": "esbuild src/main.jsx --bundle --minify --target=es2020 --jsx=automatic --loader:.js=jsx --outfile=../static/dist/app.js --define:process.env.NODE_ENV=\\\"production\\\"",
-    "watch": "esbuild src/main.jsx --bundle --target=es2020 --jsx=automatic --loader:.js=jsx --outfile=../static/dist/app.js --define:process.env.NODE_ENV=\\\"development\\\" --watch"
+    "watch": "esbuild src/main.jsx --bundle --target=es2020 --jsx=automatic --loader:.js=jsx --outfile=../static/dist/app.js --define:process.env.NODE_ENV=\\\"development\\\" --watch",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.3",
+    "esbuild": "^0.25.0",
+    "jsdom": "^26.1.0",
+    "vitest": "^3.2.7"
   }
 }

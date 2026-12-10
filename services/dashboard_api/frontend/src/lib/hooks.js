@@ -27,6 +27,9 @@ export const go = h => { if (location.hash !== h) location.hash = h; };
 export function usePoll(loader, deps = [], interval = POLL_MS) {
   const [state, setState] = useState({ data: null, error: null, loading: true, at: null });
   const seq = useRef(0);
+  // A 401 means the session ended (expired, revoked, signed out elsewhere): go back to sign-in.
+  const app = useContext(AppCtx), lost = useRef(null);
+  lost.current = app?.user ? app.authLost : null;
   const load = useCallback(async () => {
     const mine = ++seq.current;
     try {
@@ -34,6 +37,7 @@ export function usePoll(loader, deps = [], interval = POLL_MS) {
       if (mine === seq.current) setState({ data, error: null, loading: false, at: Date.now() });
     } catch (error) {
       if (mine === seq.current) setState(s => ({ ...s, error, loading: false }));
+      if (error?.status === 401 && lost.current) { const f = lost.current; lost.current = null; f(); }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);

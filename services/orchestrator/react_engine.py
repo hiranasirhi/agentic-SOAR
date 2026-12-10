@@ -14,6 +14,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.redis import RedisSaver
 from langgraph.types import Command, interrupt
 
+from shared import untrusted
 from shared.constants import (
     AGENT_TRIAGE, AGENT_INVESTIGATION, AGENT_RESPONSE,
     AGENT_CONTAINMENT, AGENT_NOTIFICATION, REDIS_AGENT_HEARTBEAT
@@ -286,7 +287,8 @@ explanation outside the JSON:
   "severity": 1-10,
   "reasoning_summary": "brief explanation of your decisions, including any false positive concerns"
 }}
-"""
+
+""" + untrusted.SYSTEM_RULES
 
 # ============================================================
 # LANGGRAPH STATE
@@ -531,11 +533,9 @@ def llm_reasoning_node(state: IncidentState) -> IncidentState:
         f"incident={incident_id}"
     )
 
-    incident_text = json.dumps(
-        incident,
-        indent=2,
-        default=str,
-    )
+    # Alert fields and memory hits are attacker-influenced: fenced, never
+    # concatenated as free text (shared/untrusted.py).
+    incident_text = untrusted.fence(incident, "current_incident")
 
     chromadb_context = state.get(
         "chromadb_context",
@@ -551,7 +551,7 @@ def llm_reasoning_node(state: IncidentState) -> IncidentState:
 {incident_text}
 
 HISTORICAL CONTEXT FROM MEMORY:
-{chromadb_context}
+{untrusted.fence(chromadb_context, "incident_memory") if chromadb_context else "(none)"}
 
 CURRENT AGENT AVAILABILITY:
 {agent_status_block}

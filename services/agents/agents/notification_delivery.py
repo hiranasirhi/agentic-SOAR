@@ -14,6 +14,9 @@ from shared.redact import redact
 
 POLL_SECONDS = 5
 OUTAGE_PAUSE_SECONDS = 60
+# auth / licence / permission problems need a person; retry less often
+CONFIG_PAUSE_SECONDS = 900
+HEALTH_SECONDS = 300
 
 
 def _line(label, value):
@@ -152,7 +155,7 @@ def deliver_hive(event_id: int):
              (event_id,), one=True)
     if not ev:
         return
-    status, error, outage = "sent", "", False
+    status, error, outage, last_kind = "sent", "", False, ""
     try:
         incident_id = ev["incident_id"]
         opened = run("SELECT 1 AS ok FROM notification_events WHERE incident_id = %s AND event_type IN %s LIMIT 1",
@@ -174,6 +177,7 @@ def deliver_hive(event_id: int):
             run("UPDATE thehive_cases SET updated_at = NOW() WHERE incident_id = %s", (incident_id,))
     except hive.HiveError as e:
         status, error, outage = ("pending" if e.retry else "failed"), str(e), e.retry
+        last_kind = e.kind
     except Exception as e:
         status, error = "pending", f"{type(e).__name__}: {redact(e)}"
         traceback.print_exc()
@@ -186,7 +190,7 @@ def deliver_hive(event_id: int):
     if error:
         print(f"[THEHIVE] event {event_id} ({ev['event_type']}): {error}")
     if outage:
-        raise hive.HiveError(error, True)
+        raise hive.HiveError(error, True, kind=last_kind)
 
 
 _paused_until = 0.0
@@ -205,15 +209,49 @@ def cycle():
         if ev["thehive_status"] == "pending" and time.time() >= _paused_until:
             try:
                 deliver_hive(ev["id"])
-            except hive.HiveError:
-                _paused_until = time.time() + OUTAGE_PAUSE_SECONDS
+            except hive.HiveError as e:
+                needs_person = e.kind in (hive.AUTH, hive.LICENCE, hive.PERMISSION)
+                _paused_until = time.time() + (CONFIG_PAUSE_SECONDS if needs_person else OUTAGE_PAUSE_SECONDS)
+                if needs_person:
+                    print(f"[THEHIVE] {e.kind} problem, deliveries paused {CONFIG_PAUSE_SECONDS}s: {hive.ADVICE.get(e.kind, '')}")
+                    _check_health()
         if ev["slack_status"] == "pending":
             outcome = deliver_slack(ev["id"])
             if outcome not in ("sent", "not_due", "skipped"):
                 print(f"[SLACK] event {ev['id']}: {outcome}")
 
 
+_redis = None
+
+
+def _check_health():
+    """Diagnose TheHive and publish the result for the dashboard."""
+    global _redis
+    try:
+        if _redis is None:
+            import redis
+            from shared import settings
+            _redis = redis.Redis(host=settings.REDIS_HOST, port=settings.REDIS_PORT, decode_responses=True,
+                                 socket_connect_timeout=5, socket_timeout=5)
+        result = hive.diagnose()
+        result["queued_events"] = (run("SELECT COUNT(*) AS n FROM notification_events WHERE thehive_status = 'pending'",
+                                       one=True) or {}).get("n")
+        result["failed_events"] = (run("SELECT COUNT(*) AS n FROM notification_events WHERE thehive_status = 'failed'",
+                                       one=True) or {}).get("n")
+        hive.publish_status(_redis, result)
+        if result["status"] not in ("ok", "not_configured"):
+            print(f"[THEHIVE] health: {result['status']} - {result.get('advice', '')}")
+    except Exception as e:
+        print(f"[THEHIVE] health check error: {type(e).__name__}: {redact(e)}")
+
+
 def start():
+    def health():
+        while True:
+            _check_health()
+            time.sleep(HEALTH_SECONDS)
+    threading.Thread(target=health, daemon=True, name="thehive-health").start()
+
     def loop():
         while True:
             try:

@@ -2,13 +2,14 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, ROLE_LABEL } from '../lib/api.js';
 import { useApp, go } from '../lib/hooks.js';
 import { Icon } from '../ui/icons.jsx';
+import { Logo } from '../ui/Logo.jsx';
 
 export const NAV = [
   ['Monitor', [['dashboard', 'Overview', 'dashboard'], ['incidents', 'Incidents', 'incidents'], ['analyst', 'Approvals', 'analyst'], ['metrics', 'Metrics', 'metrics']]],
   ['Platform', [['agents', 'Agent Health', 'agents'], ['learning', 'Learning Agent', 'learning'], ['verification', 'Verification', 'verification'], ['system', 'Self-Healing & System', 'system']]],
   ['Administration', [['users', 'Users', 'users'], ['audit', 'Audit Log', 'audit']], 'admin'],
 ];
-export const TITLES = Object.fromEntries(NAV.flatMap(g => g[1]).map(([k, t]) => [k, t]));
+export const TITLES = { ...Object.fromEntries(NAV.flatMap(g => g[1]).map(([k, t]) => [k, t])), account: 'Account security' };
 
 function usePending(enabled) {
   const [n, setN] = useState(0);
@@ -49,7 +50,7 @@ export default function Shell({ section, crumb, children }) {
   const count = k => k === 'analyst' ? pending : k === 'users' ? pendingUsers : 0;
   return <div className="app">
     <aside className="side" id="side" aria-label="Sidebar">
-      <a className="brand" href="#/dashboard"><img src="/static/logo.svg" alt="" /><span>PROTEGO<small>Agentic SOAR</small></span></a>
+      <a className="brand" href="#/dashboard"><Logo size={34} /><span>PROTEGO<small>Agentic SOAR</small></span></a>
       <nav ref={nav} aria-label="Dashboard">
         {ind && <span className="nav-ind" style={{ transform: `translateY(${ind.top}px)`, height: ind.height }} aria-hidden="true" />}
         {NAV.filter(g => g[2] !== 'admin' || isAdmin).map(([label, items]) => <div key={label} className="nav-group"><div className="side-label">{label}</div>
@@ -58,6 +59,7 @@ export default function Shell({ section, crumb, children }) {
       <div className="side-foot">
         <span className="avatar" aria-hidden="true">{(profile?.display_name ?? user ?? '?').charAt(0)}</span>
         <span className="who-text"><b>{profile?.display_name ?? user}</b><small>{ROLE_LABEL[profile?.role] ?? 'Viewer'}</small></span>
+        <a className="icon-btn ghost" href="#/account" title="Account security" aria-label="Account security"><Icon name="shield" size={17} /></a>
         <button className="icon-btn ghost" onClick={signOut} title="Sign out" aria-label="Sign out"><Icon name="logout" size={17} /></button>
       </div>
     </aside>

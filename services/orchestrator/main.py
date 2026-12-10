@@ -17,7 +17,7 @@ from datetime import datetime
 import redis
 import psycopg2
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from kafka import KafkaConsumer
 from pydantic import ValidationError
@@ -30,6 +30,7 @@ from orchestrator.memory import (
     check_false_positive,
     get_memory_stats,
 )
+from shared import plan_policy, untrusted
 from shared.constants import (
     AGENT_TRIAGE,
     AGENT_INVESTIGATION,
@@ -651,6 +652,25 @@ def startup():
 # HEALTH CHECK
 # ============================================
 
+@app.get("/internal/backup/chroma", include_in_schema=False)
+def backup_chroma(request: Request):
+    """Consistent NDJSON export of ChromaDB for the backup service. Needs the
+    shared BACKUP_TOKEN; disabled (404) when no token is configured."""
+    import hmac as _hmac
+    from fastapi.responses import StreamingResponse
+    from orchestrator import chroma_backup
+    token = os.getenv("BACKUP_TOKEN", "")
+    if not token:
+        raise HTTPException(status_code=404, detail="Not found")
+    if not _hmac.compare_digest(request.headers.get("x-backup-token", ""), token):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    try:
+        lines = list(chroma_backup.export_lines())   # snapshot taken under the write lock
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    return StreamingResponse(iter(lines), media_type="application/x-ndjson")
+
+
 @app.get("/health")
 def health_check():
     try:
@@ -785,9 +805,24 @@ def _finalize_and_dispatch(incident: dict, task_plan: dict, planner: str = "lang
     incident_id = incident["incident_id"]
     task_plan["incident_id"] = incident_id
 
+    # Nothing in an LLM plan is trusted: drop unknown agents, bound every
+    # string, never lower severity or remove required approval (plan_policy).
+    injection_flags = untrusted.scan(incident)
+    if injection_flags:
+        print(f"[SECURITY] incident={incident_id} possible prompt injection: "
+              f"{sorted({f['category'] for f in injection_flags})}")
+        redis_client.setex(f"incident:{incident_id}:injection_flags", 86400 * 7,
+                           json.dumps(injection_flags[:50]))
+    task_plan, policy_notes = plan_policy.enforce(task_plan, incident, injection_flags)
+    for note in policy_notes:
+        print(f"[POLICY] incident={incident_id} {note}")
+
     # The LLM sometimes omits mandatory agents; Python guarantees them.
     task_plan = _ensure_investigation_task(task_plan, incident)
     task_plan = _ensure_required_agent_tasks(task_plan, incident)
+    # Re-check after the safety net added response/containment tasks.
+    if plan_policy.approval_reasons(incident, task_plan):
+        task_plan["approval_required"] = True
 
     # Unique task ids: LLM / fast-path / fallback plans reuse ids such as
     # "fastpath-1", and Redis task keys are keyed only by task id.
