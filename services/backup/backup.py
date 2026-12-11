@@ -212,8 +212,25 @@ def next_run(now: datetime) -> datetime:
     return t if t > now else t + timedelta(days=1)
 
 
+def overdue(now: datetime) -> bool:
+    """True when the most recent scheduled run (BACKUP_TIME today or yesterday)
+    has no verified set at or after it, e.g. because the host was off at
+    BACKUP_TIME. The scheduler then backs up at start instead of waiting a day."""
+    good = [m for _, m in sets() if m.get("verified")]
+    if not good:
+        return True
+    newest = max(datetime.fromisoformat(m["created_at"]) for m in good)
+    if newest.tzinfo is None:
+        newest = newest.replace(tzinfo=timezone.utc)
+    last_slot = next_run(now) - timedelta(days=1)
+    return newest < last_slot
+
+
 def schedule():
     if os.getenv("BACKUP_ON_START", "false").lower() in ("1", "true", "yes"):
+        run_once()
+    elif overdue(datetime.now(timezone.utc)):
+        log("the last scheduled backup was missed - backing up now")
         run_once()
     while True:
         now = datetime.now(timezone.utc)

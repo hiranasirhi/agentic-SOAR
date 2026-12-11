@@ -53,6 +53,20 @@ def test_retention_with_no_verified_set_removes_nothing(backup):
     assert len(list(backup.BACKUP_DIR.glob("protego-*"))) == 3
 
 
+def test_overdue_catches_up_missed_runs(backup, monkeypatch):
+    monkeypatch.setattr(backup, "BACKUP_TIME", "02:30")
+    now = datetime(2026, 3, 2, 8, 0, tzinfo=timezone.utc)        # today's 02:30 slot has passed
+    assert backup.overdue(now)                                   # nothing yet
+    _make_set(backup.BACKUP_DIR, now - timedelta(hours=1), verified=False)
+    assert backup.overdue(now)                                   # only an unverified set
+    _make_set(backup.BACKUP_DIR, datetime(2026, 3, 1, 20, 0, tzinfo=timezone.utc))
+    assert backup.overdue(now)                                   # newest predates today's slot
+    _make_set(backup.BACKUP_DIR, datetime(2026, 3, 2, 2, 31, tzinfo=timezone.utc))
+    assert not backup.overdue(now)                               # today's run happened
+    early = datetime(2026, 3, 2, 1, 0, tzinfo=timezone.utc)      # before today's slot:
+    assert not backup.overdue(early)                             # yesterday's slot is covered
+
+
 def test_next_run(backup, monkeypatch):
     monkeypatch.setattr(backup, "BACKUP_TIME", "02:30")
     assert backup.next_run(datetime(2026, 5, 1, 1, 0, tzinfo=timezone.utc)).hour == 2
