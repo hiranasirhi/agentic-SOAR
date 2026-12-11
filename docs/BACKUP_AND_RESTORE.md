@@ -26,6 +26,7 @@ A set is written to a hidden `.partial-…` directory and renamed only after bot
 | `BACKUP_HOST_DIR` | `backup-data` | named volume, or a host or NAS path **outside the repository** |
 | `BACKUP_TOKEN` | (none) | shared secret for the ChromaDB export. Generate a long random value. |
 
+- **Missed runs are caught up.** If the host was off or Docker was stopped at `BACKUP_TIME`, the service backs up as soon as it starts again. It does this when no verified set exists from the most recent scheduled time or later, and logs "the last scheduled backup was missed - backing up now". It then returns to the normal schedule.
 - **Retention** runs only after a verified backup, counts only verified sets, and never removes the newest one.
 - **No overlap.** An exclusive `flock` stops two backups from running at once; a second one exits with "another backup is running".
 - **Logs and status.** Each run logs to the container log (`docker compose logs backup`) and writes `status.json`. The status also goes to Redis `backup:status`, which the dashboard shows under **System → Integrations and backups**.
