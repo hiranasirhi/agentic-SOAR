@@ -1,0 +1,80 @@
+name: Lab benchmark (manual / scheduled)
+
+# The 12-scenario replay benchmark needs the whole stack: Kafka, PostgreSQL,
+# Redis, the agents and a local Ollama with the model the proposal names
+# (qwen2.5:14b). GitHub-hosted runners have no GPU and no lab VMs, so this runs
+# on a self-hosted runner in the lab (label `protego-lab`). It is never part of
+# pull-request CI: it takes 10-30 minutes and acts on lab machines.
+#
+# Results (JSON + Markdown) are uploaded as an artifact and also stay in
+# tools/benchmark/results/ on the runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fixtures:
+        description: "Fixture set (lab = Wazuh-shaped lab alerts, legacy = the team's 12 alerts)"
+        default: lab
+        type: choice
+        options: [lab, legacy]
+      repeat:
+        description: "Repetitions of every scenario"
+        default: "3"
+      benign:
+        description: "Also replay benign events (precision)"
+        default: true
+        type: boolean
+      mode:
+        description: "full = PROTEGO; baseline = Condition B dispatcher"
+        default: full
+        type: choice
+        options: [full, baseline]
+  schedule:
+    - cron: "0 2 * * 1"      # Mondays 02:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-benchmark
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    runs-on: [self-hosted, protego-lab]
+    timeout-minutes: 120
+    env:
+      FIXTURES: ${{ inputs.fixtures || 'lab' }}
+      REPEAT: ${{ inputs.repeat || '3' }}
+      MODE: ${{ inputs.mode || 'full' }}
+      BENIGN: ${{ (inputs.benign || github.event_name == 'schedule') && '--benign' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false            # keep the runner's .env and secrets/
+      - name: Stack is up and healthy
+        run: |
+          test -f .env || { echo "::error::.env missing on the lab runner"; exit 1; }
+          docker compose up -d --build
+          for i in $(seq 1 60); do
+            curl -fsS http://localhost:8000/health >/dev/null 2>&1 && break; sleep 5
+          done
+          curl -fsS http://localhost:8000/health
+      - name: Select mode
+        if: env.MODE == 'baseline'
+        run: |
+          docker compose --profile tools up --no-start baseline-dispatcher
+          docker compose --profile tools run --rm evaluation python mode_control.py baseline
+      - name: Replay benchmark
+        run: >-
+          docker compose --profile tools run --rm bench
+          --fixtures "$FIXTURES" --repeat "$REPEAT" $BENIGN
+          --label "ci-$MODE-${{ github.run_id }}"
+      - name: Restore full mode
+        if: always() && env.MODE == 'baseline'
+        run: docker compose --profile tools run --rm evaluation python mode_control.py full
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-${{ github.run_id }}
+          path: tools/benchmark/results/ci-*-${{ github.run_id }}*

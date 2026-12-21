@@ -3,3 +3,5 @@
 Dockerfile text eol=lf
 *.sql text eol=lf
 *.py text eol=lf
+deploy/wazuh/custom-protego text eol=lf
+deploy/labsim/*.sh text eol=lf

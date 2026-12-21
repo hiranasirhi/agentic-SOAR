@@ -38,8 +38,12 @@ VM_SSH_PASSWORD = env("VM_SSH_PASSWORD", default="")
 
 def load_inventory() -> list:
     inventory = env_json("VM_INVENTORY", default=None)
-    if inventory:
-        return [_normalise(vm) for vm in inventory if isinstance(vm, dict) and vm.get("host")]
+    # VM_INVENTORY_EXTRA: hosts added without editing the main inventory,
+    # e.g. the lab-sim Linux victim (deploy/labsim)
+    extra = env_json("VM_INVENTORY_EXTRA", default=None) or []
+    if inventory or extra:
+        return [_normalise(vm) for vm in list(inventory or []) + list(extra)
+                if isinstance(vm, dict) and vm.get("host")]
 
     # Legacy: LAB_VM_IPS=10.0.0.5,10.0.0.6 (containment agent's old format)
     legacy = env("LAB_VM_IPS", default="")
@@ -118,6 +122,42 @@ def ssh_exec(vm_or_host, command: str, timeout: int = 15):
             client.close()
 
 
+def ip_in_text(ip: str, text: str) -> bool:
+    """The exact address (optionally /32) in command output: 10.0.0.1 must
+    not match 10.0.0.12."""
+    import re
+    if not ip:
+        return False
+    return re.search(r"(?<![\d.])" + re.escape(ip) + r"(?:/32)?(?![\d.])", text or "") is not None
+
+
+def ufw_denies(ip: str, ufw_status: str) -> bool:
+    """`ufw status` lists a DENY/REJECT rule for exactly this source."""
+    return any(ip_in_text(ip, line) and ("DENY" in line.upper() or "REJECT" in line.upper())
+               for line in (ufw_status or "").splitlines())
+
+
+_down_until = {}
+
+
+def ssh_reachable(vm: dict, timeout: float = 2.0, remember: float = 30.0) -> bool:
+    """Quick TCP check of the SSH port. A host that failed is remembered as
+    down for `remember` seconds, so a batch of actions does not wait for the
+    SSH timeout on it again and again."""
+    import socket
+    import time
+    host, port = vm.get("host"), int(vm.get("ssh_port") or 22)
+    if _down_until.get(host, 0) > time.time():
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            _down_until.pop(host, None)
+            return True
+    except OSError:
+        _down_until[host] = time.time() + remember
+        return False
+
+
 # ---------------------------------------------------------------------------
 # IP blocking policy
 # ---------------------------------------------------------------------------
@@ -130,11 +170,26 @@ def ssh_exec(vm_or_host, command: str, timeout: int = 15):
 ALLOW_PRIVATE_IP_BLOCKING = env_bool("ALLOW_PRIVATE_IP_BLOCKING", default=False)
 
 
+def _resolve(host: str) -> set:
+    """A host given by name (e.g. linux-sim on the compose network) protects
+    the addresses it resolves to, not only the name."""
+    import socket
+    try:
+        ipaddress.ip_address(host)
+        return {host}
+    except ValueError:
+        pass
+    try:
+        return {host} | {info[4][0] for info in socket.getaddrinfo(host, None)}
+    except OSError:
+        return {host}
+
+
 def protected_ips(inventory=None) -> set:
     ips = {ip.strip() for ip in env("PROTECTED_IPS", default="").split(",") if ip.strip()}
     for vm in inventory or []:
         if vm.get("host"):
-            ips.add(vm["host"])
+            ips |= _resolve(vm["host"])
     return ips
 
 

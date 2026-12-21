@@ -42,7 +42,7 @@ from agents.base_agent import BaseAgent
 from shared import settings
 from shared.action_policy import account_policy, process_policy
 from shared.constants import AGENT_RESPONSE
-from shared.lab import block_policy, find_vm, load_inventory, ssh_exec
+from shared.lab import block_policy, find_vm, load_inventory, ssh_exec, ssh_reachable, ufw_denies
 from shared.response_plan import task_parameters
 
 load_dotenv()
@@ -106,11 +106,15 @@ class ResponseAgent(BaseAgent):
                                         f"(Containment agent blocks network-wide)",
                             malicious_ip=malicious_ip, target_vm=victim["name"])
 
+        if not ssh_reachable(victim):
+            return {"action": "block_ip", "success": False, "verified": False, "malicious_ip": malicious_ip,
+                    "target_vm": victim["name"], "target_ip": victim["host"],
+                    "error": f"{victim['name']} unreachable (SSH port did not answer)"}
         ip = shlex.quote(malicious_ip)
         print(f"[{AGENT_RESPONSE}] Blocking {malicious_ip} on {victim['name']} ({victim['host']})")
         ok, out = ssh_exec(victim, f"sudo -n ufw insert 1 deny from {ip} to any")
         _, status = ssh_exec(victim, "sudo -n ufw status")
-        verified = malicious_ip in status
+        verified = ufw_denies(malicious_ip, status)
         return {
             "action": "block_ip",
             "success": verified,

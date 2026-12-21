@@ -4,6 +4,8 @@ from agents.base_agent import BaseAgent
 from shared.constants import AGENT_INVESTIGATION
 from shared import settings
 import ipaddress
+import json
+from concurrent.futures import ThreadPoolExecutor
 from opensearchpy import OpenSearch
 import requests
 import time
@@ -39,13 +41,21 @@ class InvestigationAgent(BaseAgent):
             ),
             verify_certs=False,
             ssl_show_warn=False,
-            timeout=15,
+            # The timeline is one indexed query; a healthy indexer answers in
+            # well under a second. 15 s with retries used to hold the whole
+            # investigation (and so the response) when the indexer was slow.
+            timeout=settings.env_int("INVESTIGATION_ES_TIMEOUT", default=5),
+            max_retries=0,
+            retry_on_timeout=False,
         )
         self.es_index = settings.env("SOAR_EVENTS_INDEX", "ES_INDEX", default="soar-events")
 
-        # VirusTotal rate limiting
+        # VirusTotal rate limiting (free tier: 4 requests/min) and a 24 h
+        # cache of reputations: a repeat attacker costs no quota and no wait.
         self.vt_last_call = 0
         self.vt_min_interval = 15
+        self.vt_cache_ttl = settings.env_int("VT_CACHE_TTL_SECONDS", default=86400)
+        self.lookup_timeout = settings.env_int("INVESTIGATION_LOOKUP_TIMEOUT", default=20)
 
         print(f"[{AGENT_INVESTIGATION}] VirusTotal: {'configured' if self.vt_api_key else 'NOT configured'}")
         print(f"[{AGENT_INVESTIGATION}] MISP: {'configured' if self.misp_url else 'NOT configured'}")
@@ -55,6 +65,25 @@ class InvestigationAgent(BaseAgent):
     # ============================================
 
     def query_virustotal(self, ip_address: str) -> dict:
+        cache_key = f"vt_cache:ip:{ip_address}"
+        try:
+            cached = self.redis_client.get(cache_key)
+            if cached:
+                result = json.loads(cached)
+                result["cached"] = True
+                print(f"[{AGENT_INVESTIGATION}] VT result for {ip_address} from cache")
+                return result
+        except Exception:
+            pass
+        result = self._query_virustotal(ip_address)
+        if not result.get("error"):
+            try:
+                self.redis_client.setex(cache_key, self.vt_cache_ttl, json.dumps(result))
+            except Exception:
+                pass
+        return result
+
+    def _query_virustotal(self, ip_address: str) -> dict:
         if not self.vt_api_key:
             return {
                 "source": "virustotal",
@@ -76,7 +105,7 @@ class InvestigationAgent(BaseAgent):
             response = requests.get(
                 f"https://www.virustotal.com/api/v3/ip_addresses/{ip_address}",
                 headers=headers,
-                timeout=15
+                timeout=(settings.env_int("TI_CONNECT_TIMEOUT", default=3), 15)
             )
 
             self.vt_last_call = time.time()
@@ -174,7 +203,9 @@ class InvestigationAgent(BaseAgent):
                     "limit": 10,
                     "returnFormat": "json"
                 },
-                timeout=15,
+                # short connect timeout: an unreachable MISP must not hold the
+                # investigation (and the response behind it) for 15 s
+                timeout=(settings.env_int("TI_CONNECT_TIMEOUT", default=3), 15),
                 verify=False
             )
 
@@ -238,11 +269,18 @@ class InvestigationAgent(BaseAgent):
     # TI CONFIDENCE SCORE
     # ============================================
 
+    @staticmethod
+    def _answered(result: dict) -> bool:
+        return bool(result) and not result.get("error") and not result.get("skipped")
+
     def calculate_ti_confidence(self, vt_result: dict, misp_result: dict) -> float:
         vt_ratio = vt_result.get("detection_ratio", 0)
         misp_numeric = misp_result.get("threat_level_numeric", 0)
 
-        if vt_result.get("error") and misp_result.get("error"):
+        # No source actually answered (errors, not configured, or VT skipped
+        # for a private IP while MISP failed): the confidence is unknown, not
+        # 0. NULL makes the response agent escalate instead of acting.
+        if not (self._answered(vt_result) or self._answered(misp_result)):
             return None
 
         confidence = (vt_ratio * 0.6) + ((misp_numeric / 3) * 0.4)
@@ -392,14 +430,32 @@ class InvestigationAgent(BaseAgent):
             is_private = True
         # VirusTotal knows nothing about RFC1918 lab addresses - save the
         # 4 req/min quota for public IPs. MISP is still asked (lab IOCs).
-        if source_ip and not is_private:
-            vt_result = self.query_virustotal(source_ip)
-        else:
-            vt_result = {"source": "virustotal", "skipped": "private or missing IP",
-                         "detection_ratio": 0, "reputation": "UNKNOWN"}
-        misp_result = self.query_misp(source_ip) if source_ip else {"found": False, "threat_level": "NONE"}
+        # The three lookups are independent: run them at the same time, so
+        # the investigation takes as long as the slowest one, not the sum.
+        t0 = time.monotonic()
+        skipped_vt = {"source": "virustotal", "skipped": "private or missing IP",
+                      "detection_ratio": 0, "reputation": "UNKNOWN"}
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="lookup") as pool:
+            f_vt = pool.submit(self.query_virustotal, source_ip) if source_ip and not is_private else None
+            f_misp = pool.submit(self.query_misp, source_ip) if source_ip else None
+            f_tl = pool.submit(self.build_attack_timeline, source_ip) if source_ip else None
+
+            def _get(fut, default):
+                if fut is None:
+                    return default
+                try:
+                    return fut.result(timeout=self.lookup_timeout)
+                except Exception as e:
+                    print(f"[{AGENT_INVESTIGATION}] lookup failed: {type(e).__name__}: {e}")
+                    return dict(default, error=f"{type(e).__name__}") if isinstance(default, dict) else default
+
+            vt_result = _get(f_vt, skipped_vt)
+            misp_result = _get(f_misp, {"source": "misp", "found": False, "threat_level": "NONE",
+                                        "skipped": "no source IP"})
+            timeline = _get(f_tl, [])
+        lookup_ms = round((time.monotonic() - t0) * 1000)
+        print(f"[{AGENT_INVESTIGATION}] lookups done in {lookup_ms} ms (parallel)")
         ti_confidence = self.calculate_ti_confidence(vt_result, misp_result)
-        timeline = self.build_attack_timeline(source_ip)
 
         lateral_movement = {"detected": False, "affected_systems": [], "system_count": 0}
         if username and timeline:
@@ -432,6 +488,9 @@ class InvestigationAgent(BaseAgent):
                     "overall_verdict": verdict
                 },
                 "ti_confidence": ti_confidence,
+                "ti_sources_answered": [n for n, r in (("virustotal", vt_result), ("misp", misp_result))
+                                        if self._answered(r)],
+                "lookup_ms": lookup_ms,
                 "threat_timeline": timeline,
                 "timeline_event_count": len(timeline),
                 "lateral_movement": lateral_movement,

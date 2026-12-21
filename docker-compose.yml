@@ -200,6 +200,10 @@ services:
     container_name: wazuh-poller
     environment:
       <<: *app-env
+    ports:
+      # push ingestion from the Wazuh manager (deploy/wazuh/README.md); keep it on
+      # the host-only lab interface, e.g. INGEST_BIND=192.168.56.1
+      - "${INGEST_BIND:-127.0.0.1}:${INGEST_PORT:-8090}:8090"
     volumes:
       - poller-state:/data
     depends_on:
@@ -506,6 +510,18 @@ services:
       kafka-init:
         condition: service_completed_successfully
 
+  # Lab-sim Linux victim (deploy/labsim/README.md): only with --profile labsim
+  linux-sim:
+    build: ./deploy/labsim
+    image: protego-linux-sim:latest
+    container_name: linux-sim
+    hostname: linux-sim
+    profiles: ["labsim"]
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, NET_RAW]
+    volumes:
+      - ./secrets/labsim_ed25519.pub:/keys/labsim_ed25519.pub:ro
+
   evaluation:
     <<: *app
     build: ./tools/evaluation
@@ -519,6 +535,25 @@ services:
       - ./secrets:/app/ssh:ro
       - ./tools/evaluation/results:/results
       - /var/run/docker.sock:/var/run/docker.sock
+
+  # Replay benchmark (tools/benchmark): stage-by-stage latency of PROTEGO itself.
+  #   docker compose --profile tools run --rm bench --fixtures lab --benign --repeat 3
+  bench:
+    <<: *app
+    image: protego-orchestrator:latest
+    container_name: bench
+    profiles: ["tools"]
+    restart: "no"
+    environment:
+      <<: *app-env
+      BENCH_RESULTS_DIR: /results
+    volumes:
+      - ./tools/benchmark:/bench:ro
+      - ./tools/benchmark/results:/results
+    entrypoint: ["python", "/bench/replay_bench.py"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
 
   es-init:
     image: curlimages/curl:latest

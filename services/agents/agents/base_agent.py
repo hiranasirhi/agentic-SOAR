@@ -99,6 +99,13 @@ class BaseAgent(ABC):
         )
 
         self.poll_interval = settings.env_int("AGENT_POLL_INTERVAL", default=5)
+        # Long poll: the orchestrator holds the request until a task is ready
+        # (or this many seconds pass), so a task starts within milliseconds
+        # instead of up to poll_interval later. 0 = plain polling. A server
+        # that ignores ?wait (the baseline dispatcher) answers at once and the
+        # loop falls back to sleeping poll_interval.
+        self.long_poll_wait = settings.env_int("AGENT_LONG_POLL_SECONDS", default=20)
+        self._last_poll_seconds = 0.0
 
         # Poll-failure tracking. This is the actual fix: previously
         # _poll_for_tasks() swallowed every exception (network drop,
@@ -385,6 +392,14 @@ class BaseAgent(ABC):
                 f"Expected state recorded: "
                 f"{check_type} → {target}"
             )
+
+            # Wake the Verification service now instead of at its next
+            # 10 s poll: the immediate check is the end point of MTTR.
+            try:
+                self.redis_client.lpush("verification:wake", incident_id)
+                self.redis_client.ltrim("verification:wake", 0, 999)
+            except Exception:
+                pass
 
             return True
 
@@ -944,11 +959,16 @@ class BaseAgent(ABC):
 
         try:
 
-            response = requests.get(
-                f"{self.orchestrator_url}"
-                f"/agents/{self.agent_name}/tasks",
-                timeout=(10, 30)
-            )
+            t0 = time.monotonic()
+            try:
+                response = requests.get(
+                    f"{self.orchestrator_url}"
+                    f"/agents/{self.agent_name}/tasks",
+                    params={"wait": self.long_poll_wait} if self.long_poll_wait > 0 else None,
+                    timeout=(10, 30 + max(0, self.long_poll_wait))
+                )
+            finally:
+                self._last_poll_seconds = time.monotonic() - t0
 
             if response.status_code == 200:
 
@@ -1274,7 +1294,15 @@ class BaseAgent(ABC):
                     f"[{self.agent_name}] "
                     f"Polling error: {e}"
                 )
+                tasks = None
 
+            # Poll again at once after work (the next task may already be
+            # ready) or after a long poll that waited; sleep only when the
+            # server answered "nothing" immediately or the poll failed.
+            if tasks or (self.consecutive_poll_failures == 0
+                         and self.long_poll_wait > 0
+                         and self._last_poll_seconds >= 1.0):
+                continue
             time.sleep(
                 self.poll_interval
             )

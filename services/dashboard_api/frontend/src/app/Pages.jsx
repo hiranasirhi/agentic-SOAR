@@ -190,18 +190,18 @@ export function Analyst() {
 export function Metrics() {
   const [days, setDays] = useState(30);
   const p = usePoll(async () => {
-    const [t, m, o] = await Promise.all([api(`/metrics/trend?days=${days}`), api(`/metrics/summary?days=${days}`), api(`/overview?hours=${days * 24}`)]);
-    return { t, m, o };
+    const [t, m, o, l] = await Promise.all([api(`/metrics/trend?days=${days}`), api(`/metrics/summary?days=${days}`), api(`/overview?hours=${days * 24}`), api(`/metrics/latency?days=${days}`).catch(() => null)]);
+    return { t, m, o, l };
   }, [days]);
   if (!p.data) return <Wait {...p} />;
-  const { t, m, o } = p.data, fpr = m.false_positive_rate;
+  const { t, m, o, l } = p.data, fpr = m.false_positive_rate;
   const opened = (t.volume ?? []).reduce((n, x) => n + +x.opened, 0), resolved = (t.volume ?? []).reduce((n, x) => n + +x.resolved, 0);
   return <>
     <Head title="Metrics" sub="Response performance and the threat landscape, from learned incidents">
       <select aria-label="Period" value={days} onChange={e => setDays(+e.target.value)}>{[[7, 'Last 7 days'], [30, 'Last 30 days'], [90, 'Last 90 days'], [365, 'Last year']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></Head>
     <Stats items={[
       { label: 'Mean time to detect', value: secs(m.avg_mttd_seconds), sub: 'MTTD · alert to incident', lead: true },
-      { label: 'Mean time to respond', value: secs(m.avg_mttr_seconds), sub: `MTTR · median ${secs(m.median_mttr_seconds)}` },
+      { label: 'Mean time to respond', value: secs(m.avg_mttr_seconds), sub: `MTTR · verified in the lab · median ${secs(m.median_mttr_seconds)} · ${m.mttr_verified_count ?? 0} verified` },
       { label: 'False positive rate', value: fpr === null || fpr === undefined ? '–' : `${Math.round(fpr * 1000) / 10}%`, sub: `FPR · of ${m.incidents_measured ?? 0} measured incidents` },
       { label: 'Self-healing', value: (m.healing || []).reduce((n, x) => n + x.n, 0), sub: 'automatic recoveries', href: '#/system' },
     ]} />
@@ -212,6 +212,7 @@ export function Metrics() {
     </div>
     <Card className="mb" title="Incidents opened and resolved" extra={<div className="legend"><span><i style={{ background: 'var(--base)' }} />Opened<b className="num">{opened}</b></span><span><i style={{ background: 'var(--aqua)' }} />Resolved<b className="num">{resolved}</b></span></div>}>
       <Columns series={t.volume} keys={[['opened', 'Opened', 'var(--base)'], ['resolved', 'Resolved', 'var(--aqua)']]} none="No incidents in this period" width={1100} /></Card>
+    <StageLatency l={l} />
     <Card title="Threat landscape" extra={<span className="small muted">Attacking IP → targeted host → ATT&amp;CK technique</span>}>
       <Topology links={o.topology?.links} />
       <div className="landscape">
@@ -221,6 +222,25 @@ export function Metrics() {
       </div></Card>
     <p className="small muted" style={{ marginTop: 14 }}>MTTD and MTTR are recorded when an incident is learned, so open incidents are not yet included.</p>
   </>;
+}
+
+// Where the time goes, stage by stage, from incident_timings
+const LAT_GROUPS = [['all', 'All incidents'], ['1-8', 'Severity 1–8'], ['9-10', 'Severity 9–10']];
+export function StageLatency({ l }) {
+  const [group, setGroup] = useState('all');
+  if (!l) return null;
+  const rows = (group === 'all' ? l.segments : l.by_severity?.[group]) ?? [];
+  const target = { mttd: l.targets?.mttd, pipeline: l.targets?.pipeline, mttr: l.targets?.mttr };
+  const tone = r => target[r.key] === undefined || r.p95 === null ? '' : (r.p95 <= target[r.key] ? 'ok' : 'bad');
+  return <Card className="mb" title="Stage latency" extra={<select aria-label="Severity group" value={group} onChange={e => setGroup(e.target.value)}>{LAT_GROUPS.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select>}>
+    {!l.incidents_with_timings ? <Empty>No stage timings recorded in this period</Empty> : <>
+      <div className="scroll"><table><thead><tr><th>Stage</th><th>Incidents</th><th>Mean</th><th>Median</th><th>p90</th><th>p95</th><th>Max</th><th>Target</th></tr></thead><tbody>
+        {rows.map(r => <tr key={r.key} className={['mttd', 'mttr'].includes(r.key) ? 'hl' : ''}><td className="grow">{['mttd', 'mttr', 'pipeline'].includes(r.key) ? <b>{r.label}</b> : r.label}</td>
+          <td className="num">{r.n}</td><td>{secs(r.mean)}</td><td>{secs(r.median)}</td><td>{secs(r.p90)}</td><td>{secs(r.p95)}</td><td>{secs(r.max)}</td>
+          <td>{target[r.key] !== undefined ? <Chip tone={tone(r)}>{`< ${secs(target[r.key])}`}</Chip> : ''}</td></tr>)}
+      </tbody></table></div>
+      <p className="small muted" style={{ marginTop: 10 }}>{l.incidents_with_timings} incidents with timings · {l.responded} with a response · {l.verified} verified in the lab. MTTR ends only when the Verification service confirms the action on the machine; the target column compares p95.</p></>}
+  </Card>;
 }
 
 // ------------------------------------------------------------ users (admin)

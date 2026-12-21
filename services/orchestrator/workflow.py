@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from orchestrator import react_engine
-from shared import approvals, session
+from shared import approvals, session, timing
 from shared.constants import (AGENT_CONTAINMENT, AGENT_INVESTIGATION, AGENT_NOTIFICATION, AGENT_RESPONSE,
                               AGENT_TRIAGE, APPROVAL_GATED_AGENTS)
 from shared.notifications import emit
@@ -182,6 +182,9 @@ def _open(incident_id: str, plan: dict, finished: set) -> dict:
          "task_status": {a["task_id"]: _status(a["task_id"]) for a in plan["actions"]}})
     if created:
         print(f"[APPROVAL] {incident_id}: request {row['approval_id']} is PENDING")
+        timing.record_async(incident_id, "approval_requested",
+                            row["created_at"].timestamp() if row.get("created_at") else None,
+                            {"approval_id": str(row["approval_id"]), "severity": row.get("severity")})
     return row
 
 
@@ -259,6 +262,12 @@ def resume(row: dict):
                  [("Incident", incident_id), ("Not executed", row["proposed_action"])],
                  text="The response was not executed. A person must handle this incident.", incident_id=incident_id)
         approvals.mark_resumed(aid)
+    if row.get("decided_at"):
+        timing.record_async(incident_id, "approval_decided", row["decided_at"].timestamp(),
+                            {"approval_id": aid, "status": status})
+    # a released response/containment task is ready now: hand it to the
+    # agent that is already waiting for it
+    m._wake_dispatch()
     print(f"[APPROVAL] {incident_id}: {status} by {row['analyst_id']}, workflow resumed")
 
 

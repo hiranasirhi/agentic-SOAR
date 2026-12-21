@@ -5,3 +5,5 @@
 pytest>=8
 pytest-timeout>=2.3
 httpx>=0.27
+# Detection pipeline tests (tests/test_pipeline.py import the detection engine)
+numpy>=1.26

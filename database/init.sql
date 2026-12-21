@@ -411,3 +411,32 @@ CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (username) WH
 -- SSO sessions keep the IdP's ID token (encrypted) so sign-out can end the IdP
 -- session too (id_token_hint). Rollback: ALTER TABLE user_sessions DROP COLUMN IF EXISTS idp_token_enc;
 ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS idp_token_enc TEXT;
+
+-- ------------------------------------------------------------
+-- Stage timestamps for the MTTD / MTTR breakdown (2026-12, additive).
+-- One row per incident and stage, first value wins (shared/timing.py).
+-- Rollback: DROP TABLE IF EXISTS incident_timings;
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS incident_timings (
+    incident_id VARCHAR(255) NOT NULL,
+    stage VARCHAR(40) NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    recorded_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (incident_id, stage)
+);
+CREATE INDEX IF NOT EXISTS idx_incident_timings_stage ON incident_timings (stage, ts DESC);
+
+-- MTTR follows the proposal (§10.3): it is only set when a response action was
+-- verified in the target environment. closure_seconds (detection -> incident
+-- closed) is kept separately and is never reported as MTTR.
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS mttr_verified BOOLEAN;
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS closure_seconds FLOAT;
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS severity INTEGER;
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS planner VARCHAR(30);
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS approval_wait_seconds FLOAT;
+
+-- Evaluation runs: what the response verification found, and stage timings.
+ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS mttr_verified BOOLEAN;
+ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS severity INTEGER;
+ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS stage_timings JSONB;

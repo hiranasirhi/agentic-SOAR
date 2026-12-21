@@ -23,6 +23,7 @@ from kafka import KafkaConsumer
 from pydantic import ValidationError
 
 from orchestrator import memory, workflow
+from orchestrator.longpoll import Notifier
 from orchestrator.react_engine import run_react_loop, resume_checkpoint
 from orchestrator.memory import (
     store_incident,
@@ -41,7 +42,7 @@ from shared.constants import (
     TOPIC_INCIDENTS,
 )
 from shared.models import TaskPlan, AgentResult
-from shared import approvals, settings
+from shared import approvals, settings, timing
 from shared.notifications import emit
 from shared.redact import redact
 
@@ -66,7 +67,10 @@ DEBUG_DISPATCH = os.getenv("ORCHESTRATOR_DEBUG_DISPATCH", "0") == "1"
 # used to run inline in the consumer's for-loop, so one incident that
 # was slow (or, pre-fix, hung) stalled ingestion of every message
 # behind it. Now each message is handed off to a worker pool instead.
-INCIDENT_WORKER_COUNT = int(os.getenv("ORCHESTRATOR_INCIDENT_WORKERS", "4"))
+# 12: incidents that need the LLM queue on react_engine.llm_slots (one GPU
+# call at a time), so policy/fast-path incidents need free workers to avoid
+# waiting behind them (head-of-line blocking measured with 4 workers).
+INCIDENT_WORKER_COUNT = int(os.getenv("ORCHESTRATOR_INCIDENT_WORKERS", "12"))
 
 # ============================================
 # FASTAPI APPLICATION
@@ -645,6 +649,9 @@ def startup():
     threading.Thread(target=stale_task_recovery_loop, daemon=True).start()
     # Load the embedding model / open ChromaDB off the request path
     threading.Thread(target=memory.warmup, daemon=True).start()
+    # Load the LLM into GPU memory before the first incident needs it
+    from orchestrator import react_engine as _re
+    threading.Thread(target=_re.warmup, daemon=True).start()
     threading.Thread(target=inflight_recovery_on_startup, daemon=True).start()
 
 
@@ -768,13 +775,20 @@ async def process_incident_logic(incident: dict):
     redis_client.setex(f"incident:{incident_id}", 86400, json.dumps(incident, default=str))
     _insert_incident_into_postgres(incident, detected_at=incident["detected_at"])
 
+    # Stage timings: what the pipeline stamped on the way in, then ours.
+    received_at = time.time()
+    pipeline_ts = incident.get("pipeline_ts") if isinstance(incident.get("pipeline_ts"), dict) else {}
+    threading.Thread(target=timing.record_many, args=(incident_id, pipeline_ts), daemon=True).start()
+    timing.record_async(incident_id, "orchestrator_received", received_at)
+    timing.record_async(incident_id, "plan_started")
+
     try:
         try:
-            print("Running LLM ReAct reasoning loop...")
-            raw_plan = run_react_loop(incident)
+            print("Running LangGraph planning (prepare -> policy | LLM ReAct -> validate)...")
+            raw_plan = dict(run_react_loop(incident))
+            planner = raw_plan.pop("_planner", None) or "langgraph"
             task_plan = TaskPlan(**raw_plan).dict()
-            print("ReAct completed successfully")
-            planner = "langgraph"
+            print(f"Planning completed (planner={planner})")
         except Exception as e:
             print(f"ReAct failed: {e}")
             traceback.print_exc()
@@ -783,6 +797,9 @@ async def process_incident_logic(incident: dict):
             planner = "fallback"
 
         task_plan = _finalize_and_dispatch(incident, task_plan, planner=planner)
+        timing.record_async(incident_id, "plan_ready", detail={
+            "planner": planner, "ms": round((time.monotonic() - t_process_start) * 1000),
+            "agents": [a.get("agent") for a in task_plan.get("actions", [])]})
     finally:
         redis_client.delete(lock_key)
 
@@ -862,6 +879,7 @@ def _finalize_and_dispatch(incident: dict, task_plan: dict, planner: str = "lang
     redis_client.delete(f"orchestrator:inflight:{incident_id}")
     print(f"[WATCHDOG] Cleared in-flight marker for {incident_id}")
     print(f"Task Plan Ready: {incident_id}")
+    _wake_dispatch()
     return task_plan
 
 
@@ -1158,7 +1176,8 @@ def _ensure_required_agent_tasks(task_plan: dict, incident: dict) -> dict:
                 "task_id": str(uuid.uuid4()),
                 "agent": AGENT_INVESTIGATION,
                 "action": "gather_ioc_timeline",
-                "depends_on": [triage_id],
+                # runs in parallel with triage: it needs none of triage's output
+                "depends_on": [],
             }
             actions.append(investigation)
 
@@ -1211,7 +1230,8 @@ def _ensure_required_agent_tasks(task_plan: dict, incident: dict) -> dict:
 
     # Whatever the LLM planned, nothing is changed before triage and
     # investigation have reported (their findings decide if it may run), and
-    # those two never wait for anything that comes later.
+    # those two never wait for anything: they run in parallel (neither needs
+    # the other's output), which takes one agent hop off every incident.
     first = [i for i in (triage_id, (find_agent(AGENT_INVESTIGATION) or {}).get("task_id")) if i]
     for a in actions:
         if a.get("agent") in APPROVAL_GATED_AGENTS:
@@ -1219,7 +1239,7 @@ def _ensure_required_agent_tasks(task_plan: dict, incident: dict) -> dict:
         elif a.get("agent") == AGENT_TRIAGE:
             a["depends_on"] = []
         elif a.get("agent") == AGENT_INVESTIGATION:
-            a["depends_on"] = [triage_id]
+            a["depends_on"] = []
 
     # --------------------------------------------------
     # NOTIFICATION
@@ -1473,6 +1493,7 @@ def _cleanup_finished_plan(incident_id: str, plan: dict):
             incident_id,
             "closed"
         )
+        timing.record_async(incident_id, "closed")
         outcome = "; ".join(f"{a.get('agent')}: {a.get('final_status')}" for a in archived_plan["actions"])
         emit(f"closed:{incident_id}", "incident_closed", f"Incident closed: {incident_id}",
              text=f"PROTEGO finished this incident. {outcome}", incident_id=incident_id, slack=False)
@@ -1655,8 +1676,25 @@ def _dlog(*args, **kwargs):
         print(*args, **kwargs)
 
 
+# ============================================
+# LONG-POLL DISPATCH (orchestrator/longpoll.py)
+# ============================================
+_dispatch = Notifier(max_wait=float(os.getenv("DISPATCH_LONG_POLL_MAX_SECONDS", "25")))
+
+
+def _wake_dispatch():
+    _dispatch.wake()
+
+
 @app.get("/agents/{agent_name}/tasks")
-def get_agent_tasks(agent_name: str):
+def get_agent_tasks(agent_name: str, wait: float = 0):
+    """One ready task for this agent. With wait > 0 (seconds, capped at
+    DISPATCH_LONG_POLL_MAX_SECONDS) the call waits for one instead of
+    returning an empty list at once."""
+    return _dispatch.wait_for(lambda: _get_agent_tasks_once(agent_name), wait)
+
+
+def _get_agent_tasks_once(agent_name: str):
     """
     Return ONE ready task for the requested agent.
 
@@ -2597,6 +2635,7 @@ def receive_result(result: dict):
     redis_client.setex(f"result:{validated.task_id}", 86400, validated.json())
     redis_client.setex(f"task_status:{validated.task_id}", 86400, task_status)
     redis_client.delete(f"task_claimed_at:{validated.task_id}")
+    _wake_dispatch()
 
     incident_id = incident_id or result.get("incident_id")
     action_name = (action or {}).get("action", "unknown")
@@ -2631,12 +2670,16 @@ def receive_result(result: dict):
                 validated.error_message,
             ),
         )
+        timing.record_async(incident_id, f"{validated.agent_name}_done", detail={
+            "success": validated.success, "action": action_name,
+            "status": (validated.output or {}).get("status") if isinstance(validated.output, dict) else None})
         if validated.agent_name in APPROVAL_GATED_AGENTS:
             _announce_response(incident_id, validated, action_name)
         try:
             workflow.advance(incident_id)
         except Exception as e:
             print(f"[RESULT] workflow step for {incident_id} will be retried: {redact(e)}")
+        _wake_dispatch()
     else:
         print(f"[RESULT] WARNING: no incident for task={validated.task_id}; Redis state still stored")
 

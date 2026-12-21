@@ -5,19 +5,25 @@
 #   .\tools\run-tools.ps1 -Task metrics             # precision / recall / F1 + MTTD / MTTR per mode
 #   .\tools\run-tools.ps1 -Task self-healing        # kill each agent, measure watchdog recovery time
 #   .\tools\run-tools.ps1 -Task mode-full           # make sure the orchestrator (not baseline) is live
+#   .\tools\run-tools.ps1 -Task bench -Fixtures lab -Repeats 3 [-LinuxHost linux-sim] [-Label full]
+#                                                   # replay benchmark (tools/benchmark): MTTD/MTTR stages, P/R/F1
+#   .\tools\run-tools.ps1 -Task labsim              # start the lab-sim Linux victim (deploy/labsim)
 #
 # harness.py switches modes itself (mode_control.py) through the Docker socket,
 # so no manual orchestrator/baseline juggling is needed.
 
 param(
     [Parameter(Mandatory=$true)]
-    [ValidateSet("es-init", "build", "evaluate-full", "evaluate-baseline", "metrics", "self-healing", "mode-full", "mode-baseline")]
+    [ValidateSet("es-init", "build", "evaluate-full", "evaluate-baseline", "metrics", "self-healing", "mode-full", "mode-baseline", "bench", "labsim")]
     [string]$Task,
     [string]$Scenarios = "all",
     [string]$Agent = "all",
     [int]$Repeats = 1,
     [string]$Batch = "",          # metrics: one run_batch_id
-    [string]$Compare = ""         # metrics: "<full_batch_id> <baseline_batch_id>"
+    [string]$Compare = "",        # metrics: "<full_batch_id> <baseline_batch_id>"
+    [string]$Fixtures = "lab",    # bench: lab | legacy
+    [string]$LinuxHost = "",      # bench: e.g. linux-sim
+    [string]$Label = "run"        # bench: result file prefix
 )
 
 Set-Location $PSScriptRoot\..
@@ -58,6 +64,16 @@ switch ($Task) {
     "mode-baseline" {
         docker compose --profile tools up --no-start baseline-dispatcher
         docker compose --profile tools run --rm evaluation python mode_control.py baseline
+    }
+    "bench" {
+        $extra = @()
+        if ($LinuxHost) { $extra += @("--linux-host", $LinuxHost) }
+        docker compose --profile tools run --rm bench --fixtures $Fixtures --repeat $Repeats --benign --label $Label @extra
+    }
+    "labsim" {
+        if (-not (Test-Path secrets\labsim_ed25519)) { ssh-keygen -t ed25519 -N '""' -C protego-labsim -f secrets\labsim_ed25519 }
+        docker compose --profile labsim up -d --build linux-sim
+        Write-Host "Add VM_INVENTORY_EXTRA for linux-sim to .env (see deploy/labsim/README.md), then: docker compose up -d" -ForegroundColor Yellow
     }
 }
 

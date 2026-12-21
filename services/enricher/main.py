@@ -27,6 +27,7 @@ from kafka import KafkaConsumer, KafkaProducer
 sys.stdout.reconfigure(line_buffering=True)
 sys.path.insert(0, "/app")
 
+from shared import timing
 from shared.constants import (
     TOPIC_NORMALIZED, TOPIC_ENRICHED, PIPELINE_HEARTBEAT_EVENT_TYPE,
 )
@@ -61,10 +62,12 @@ def connect():
                 value_deserializer=safe_json,
                 group_id="enricher-group",
                 auto_offset_reset="earliest",
+                fetch_max_wait_ms=100,
             )
             producer = KafkaProducer(
                 bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
                 value_serializer=lambda m: json.dumps(m, default=str).encode("utf-8"),
+                linger_ms=0, acks=1, retries=5,
             )
             return consumer, producer
         except Exception as e:
@@ -166,7 +169,15 @@ def get_asset_info(event: dict) -> dict:
 
 # ---------------------------------------------------------------- AD user
 
+# While AD is unreachable, skip lookups for AD_BACKOFF_SECONDS instead of
+# paying the LDAP connect timeout for every new user name (a burst of alerts
+# with different users would otherwise stall the whole pipeline).
+AD_BACKOFF_SECONDS = int(env("AD_BACKOFF_SECONDS", default="60"))
+_ad_down_until = 0.0
+
+
 def get_user_department(username: str):
+    global _ad_down_until
     if not AD_SERVER or not username:
         return None
 
@@ -174,19 +185,25 @@ def get_user_department(username: str):
     cached = r.get(cache_key)
     if cached is not None:
         return cached or None
+    if time.time() < _ad_down_until:
+        return None
 
     department = ""
     try:
         from ldap3 import Server, Connection, ALL
+        from ldap3.utils.conv import escape_filter_chars
         conn = Connection(Server(AD_SERVER, get_info=ALL, connect_timeout=3),
                           user=AD_BIND_USER, password=AD_BIND_PASS,
                           auto_bind=True, receive_timeout=3)
-        conn.search(AD_BASE_DN, f"(sAMAccountName={username})", attributes=["department"])
+        conn.search(AD_BASE_DN, f"(sAMAccountName={escape_filter_chars(username)})", attributes=["department"])
         if conn.entries and "department" in conn.entries[0]:
             department = str(conn.entries[0].department.value or "")
         conn.unbind()
     except Exception as e:
-        print(f"[ENRICHER] AD lookup failed for {username}: {e}")
+        print(f"[ENRICHER] AD lookup failed for {username}: {e} - "
+              f"skipping AD for {AD_BACKOFF_SECONDS}s")
+        _ad_down_until = time.time() + AD_BACKOFF_SECONDS
+        return None
 
     # Cache misses too, so a burst of events does not hammer LDAP
     r.setex(cache_key, LDAP_CACHE_TTL, department)
@@ -236,7 +253,9 @@ def main():
                 producer.send(TOPIC_ENRICHED, event)
                 continue
 
+            timing.stamp(event, "enricher_in")
             event = enrich(event)
+            timing.stamp(event, "enricher_out")
             producer.send(TOPIC_ENRICHED, event)
             print(f"[ENRICHER] rule={event.get('rule_id')} "
                   f"desc={event.get('rule_description')} "
