@@ -111,9 +111,39 @@ def wd(monkeypatch):
     monkeypatch.setattr(w, "notify", lambda key, kind, *a, **k: log["notify"].append(kind))
     monkeypatch.setattr(w.time, "sleep", lambda s: None)
     monkeypatch.setattr(w, "RECOVERY_WAIT_SECONDS", 3)
+    monkeypatch.setattr(w, "estimated_recovery_seconds", lambda name: (12.5, 4))
+    monkeypatch.setattr(w, "container_uptime", lambda c: None)
     for d in (w._last_restart, w._first_miss_time, w._consecutive_failures):
         d.clear()
     return w, log
+
+
+def test_container_still_starting_is_not_restarted(wd, monkeypatch):
+    w, log = wd
+    monkeypatch.setattr(w, "container_info", lambda c: (0, "running", ""))
+    monkeypatch.setattr(w, "container_uptime", lambda c: 5.0)
+    w.heal("orchestrator", "protego-orchestrator", lambda: True)
+    assert log["restart"] == [] and log["notify"] == []
+    monkeypatch.setattr(w, "container_uptime", lambda c: w.STARTUP_GRACE_SECONDS + 1)
+    w.heal("orchestrator", "protego-orchestrator", lambda: True)
+    assert log["restart"] == ["protego-orchestrator"]
+
+
+@pytest.mark.parametrize("state", ["created", "restarting", "removing"])
+def test_container_in_transition_is_left_to_docker(wd, monkeypatch, state):
+    w, log = wd
+    monkeypatch.setattr(w, "container_info", lambda c: (0, state, ""))
+    w.heal("orchestrator", "protego-orchestrator", lambda: True)
+    assert log["restart"] == []
+
+
+def test_down_alert_carries_recovery_estimate(wd, monkeypatch):
+    w, log = wd
+    fields = []
+    monkeypatch.setattr(w, "notify", lambda key, kind, title, f=(), *a, **k: fields.append((kind, dict(f))))
+    w.heal("triage", "protego-triage", lambda: True)
+    down = dict(fields)["agent_down"]
+    assert "12.5s" in down["Estimated recovery"]
 
 
 def test_restart_and_recovery_time(wd):

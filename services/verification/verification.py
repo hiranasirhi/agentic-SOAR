@@ -16,6 +16,7 @@ On drift:
 first_verified_at / first_ok_at are what the Learning agent uses for MTTR.
 """
 
+import ipaddress
 import json
 import shlex
 import socket
@@ -31,10 +32,10 @@ import redis
 sys.stdout.reconfigure(line_buffering=True)
 sys.path.insert(0, "/app")
 
-from shared import settings
+from shared import settings, timing
 from shared.notifications import emit
 from shared.action_policy import process_policy
-from shared.lab import find_vm, find_vm_for_target, load_inventory, ssh_exec
+from shared.lab import find_vm, find_vm_for_target, ip_in_text, load_inventory, ssh_exec
 
 VERIFY_INTERVAL_SECONDS = settings.env_int("VERIFY_INTERVAL_SECONDS", default=10)
 VERIFY_GRACE_SECONDS = settings.env_int("VERIFY_GRACE_SECONDS", default=1200)
@@ -42,6 +43,12 @@ VERIFY_RECHECK_SECONDS = settings.env_int("VERIFY_RECHECK_SECONDS", default=300)
 VERIFY_LDAP = settings.env_bool("VERIFY_LDAP", default=bool(settings.env("AD_SERVER")))
 AUTO_REAPPLY = settings.env_bool("VERIFY_AUTO_REAPPLY", default=True)
 MONITOR_VM_NAME = settings.env("MONITOR_VM_NAME", default="")
+# Optional: a lab VM that is the attacker (e.g. kali). When the blocked IP is
+# that VM's own address, the check also proves the block from the outside: a
+# TCP connection from the attacker to the victim must fail.
+ATTACKER_VM_NAME = settings.env("ATTACKER_VM_NAME", default="")
+PROBE_PORT = settings.env_int("VERIFY_PROBE_PORT", default=22)
+WAKE_KEY = "verification:wake"
 
 AD_SERVER = settings.env("AD_SERVER", default="")
 AD_BIND_USER = settings.env("AD_BIND_USER", "AD_USER", default="")
@@ -55,6 +62,14 @@ INVENTORY = load_inventory()
 redis_client = redis.Redis(
     host=settings.REDIS_HOST, port=settings.REDIS_PORT, decode_responses=True,
     socket_connect_timeout=5, socket_timeout=5, retry_on_timeout=True,
+)
+
+
+# BLPOP blocks for up to VERIFY_INTERVAL_SECONDS: a client whose socket
+# timeout is longer than that
+wake_client = redis.Redis(
+    host=settings.REDIS_HOST, port=settings.REDIS_PORT, decode_responses=True,
+    socket_connect_timeout=5, socket_timeout=VERIFY_INTERVAL_SECONDS + 10,
 )
 
 
@@ -75,13 +90,41 @@ def resolve_vm(target: str, expected: dict):
 # ====================================================================
 
 def check_ufw_rule(vm, malicious_ip: str) -> dict:
+    """The deny must be in force, not just configured:
+       1. the kernel rule (iptables ufw-user-input chain, DROP/REJECT for the IP);
+          `ufw status` as the fallback when sudo allows only ufw;
+       2. when the attacker is a lab VM, a TCP connect from it must now fail."""
     if not vm:
         return {"ok": None, "reason": "VM not in VM_INVENTORY - cannot verify"}
-    ok, output = ssh_exec(vm, "sudo -n ufw status")
-    if not ok:
-        return {"ok": None, "reason": f"SSH/ufw failed: {output.strip()[:200]}"}
-    present = bool(malicious_ip) and malicious_ip in output
-    return {"ok": present, "reason": "rule present" if present else "UFW rule MISSING - drift"}
+    try:
+        ipaddress.ip_address(malicious_ip)
+    except ValueError:
+        return {"ok": None, "reason": f"no valid IP to verify ({malicious_ip!r})"}
+    ok, output = ssh_exec(vm, "sudo -n iptables -S ufw-user-input")
+    source = "kernel rule (iptables)"
+    if ok:
+        present = any(ip_in_text(malicious_ip, line) and ("DROP" in line or "REJECT" in line)
+                      for line in output.splitlines())
+    else:
+        ok, output = ssh_exec(vm, "sudo -n ufw status")
+        source = "ufw status"
+        if not ok:
+            return {"ok": None, "reason": f"SSH/ufw failed: {output.strip()[:200]}"}
+        present = any(ip_in_text(malicious_ip, line) and "DENY" in line.upper() for line in output.splitlines())
+    if not present:
+        return {"ok": False, "reason": f"UFW deny for {malicious_ip} MISSING ({source}) - drift"}
+    reason = f"deny for {malicious_ip} in force ({source})"
+    attacker = find_vm(INVENTORY, name=ATTACKER_VM_NAME) if ATTACKER_VM_NAME else None
+    if attacker and attacker.get("host") == malicious_ip and vm.get("host"):
+        probe = (f"timeout 4 bash -c 'echo > /dev/tcp/{shlex.quote(vm['host'])}/{int(PROBE_PORT)}' "
+                 f"&& echo OPEN || echo BLOCKED")
+        pok, pout = ssh_exec(attacker, probe)
+        if pok and "OPEN" in pout:
+            return {"ok": False, "reason": f"{reason}, but {malicious_ip} can still connect to "
+                                           f"{vm['host']}:{PROBE_PORT} - not enforced"}
+        if pok and "BLOCKED" in pout:
+            reason += f"; connection from the attacker to {vm['host']}:{PROBE_PORT} fails"
+    return {"ok": True, "reason": reason}
 
 
 def _reachable(host: str, port: int = 22, timeout: float = 3) -> bool:
@@ -107,16 +150,29 @@ def check_host_isolation(agent_id: str, expected: dict) -> dict:
                       "host STILL REACHABLE - isolation drift"}
 
 
+_RAN = "PROTEGO_CHECK_RAN"
+
+
 def check_process_killed(vm, pid, process_name: str) -> dict:
     if not vm:
         return {"ok": None, "reason": "VM not in VM_INVENTORY - cannot verify"}
+    # The listing command exits non-zero when nothing matches, so the exit
+    # status cannot tell "not running" from "could not reach the VM". A
+    # sentinel echoed after it proves the command ran on the VM; without it
+    # the result is unknown, never "process not running".
     if vm.get("os") == "windows":
         cmd = f'tasklist /FI "PID eq {pid}"' if pid else f'tasklist /FI "IMAGENAME eq {process_name}"'
-        _, out = ssh_exec(vm, cmd)
-        running = (str(pid) in out) if pid else (process_name.lower() in out.lower())
+        _, out = ssh_exec(vm, f"{cmd} & echo {_RAN}")
     else:
         cmd = f"ps -p {int(pid)} -o pid=" if pid and str(pid).isdigit() else f"pgrep -x {shlex.quote(process_name)}"
-        _, out = ssh_exec(vm, cmd)
+        _, out = ssh_exec(vm, f"{cmd}; echo {_RAN}")
+    if _RAN not in (out or ""):
+        return {"ok": None, "reason": f"cannot check processes on {vm.get('name') or vm.get('host')}: "
+                                      f"{(out or '').strip()[:160]}"}
+    out = out.replace(_RAN, "")
+    if vm.get("os") == "windows":
+        running = (str(pid) in out) if pid else (process_name.lower() in out.lower())
+    else:
         running = out.strip() != ""
     return {"ok": not running,
             "reason": "process not running" if not running else "process STILL RUNNING - drift"}
@@ -127,7 +183,9 @@ def check_account_disabled(username: str, expected: dict) -> dict:
         vm = resolve_vm(expected.get("target_vm") or "", expected)
         if not vm:
             return {"ok": None, "reason": "local account VM unknown"}
-        _, out = ssh_exec(vm, f"sudo -n passwd -S {shlex.quote(username)}")
+        ran, out = ssh_exec(vm, f"sudo -n passwd -S {shlex.quote(username)}")
+        if not ran:
+            return {"ok": None, "reason": f"cannot read account state: {out.strip()[:160]}"}
         locked = " L " in f" {out} " or " LK " in f" {out} "
         return {"ok": locked, "reason": "local account locked" if locked else "local account UNLOCKED - drift"}
 
@@ -351,6 +409,11 @@ def run_cycle():
 
         try:
             record_result(row["id"], result["ok"], reason, reapplied, escalated)
+            if result["ok"] is True and not row.get("first_ok_at"):
+                # MTTR end point (proposal: verified in the environment)
+                timing.record(row["incident_id"], "verified_ok", detail={
+                    "check_type": row["check_type"], "target": row["target"],
+                    "check_no": check_no, "reason": reason[:300]})
             # The scheduled checks, and any change of outcome, go on the case.
             if check_no <= 3 or result["ok"] != row.get("last_check_ok"):
                 outcome = {True: "in place", False: "NOT in place", None: "could not be verified"}[result["ok"]]
@@ -372,7 +435,22 @@ def main():
             run_cycle()
         except Exception:
             traceback.print_exc()
-        time.sleep(max(0, VERIFY_INTERVAL_SECONDS - (time.time() - start)))
+        wait_for_wake(max(0, VERIFY_INTERVAL_SECONDS - (time.time() - start)))
+
+
+def wait_for_wake(seconds: float):
+    """Sleep until the next poll, or until an agent records a new expected
+    state (Redis list verification:wake): the T+0 check then runs at once
+    instead of up to VERIFY_INTERVAL_SECONDS later."""
+    if seconds <= 0:
+        return
+    try:
+        got = wake_client.blpop(WAKE_KEY, timeout=max(1, int(seconds)))
+        if got:
+            # several agents may have pushed: one cycle covers them all
+            redis_client.delete(WAKE_KEY)
+    except Exception:
+        time.sleep(seconds)
 
 
 if __name__ == "__main__":

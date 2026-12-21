@@ -109,6 +109,9 @@ jobs:
           shared/thehive_client.py shared/thehive_check.py
           services/dashboard_api/auth.py services/dashboard_api/mfa.py services/dashboard_api/oidc.py
           services/backup services/orchestrator/chroma_backup.py services/verification/verification.py
+          services/orchestrator/planner.py services/orchestrator/longpoll.py
+          services/normalizer/normalize.py services/detection-engine/detection.py
+          shared/severity.py shared/timing.py shared/pipeline_rules.py shared/llm_gate.py shared/lab.py
       - name: Docker Compose file is valid
         run: cp .env.example .env && docker compose config -q && rm .env
       - name: No secrets, keys or dumps are tracked

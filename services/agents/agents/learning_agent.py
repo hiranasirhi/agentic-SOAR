@@ -18,7 +18,7 @@ from langchain_ollama import OllamaLLM
 from dotenv import load_dotenv
 
 from shared import settings
-from shared import untrusted
+from shared import llm_gate, untrusted
 from shared.notifications import emit
 from shared.learning_log import record as log_learning, timer
 
@@ -77,6 +77,8 @@ class LearningAgent:
             base_url=settings.OLLAMA_URL,
             temperature=0,
             client_kwargs={"timeout": settings.OLLAMA_TIMEOUT_SECONDS},
+            num_predict=settings.OLLAMA_REPORT_MAX_TOKENS,
+            **settings.ollama_options(),
         )
 
         # Each incident may wait up to VERIFICATION_WAIT_TIMEOUT for its
@@ -257,8 +259,11 @@ class LearningAgent:
 
     @staticmethod
     def _parse_ts(value):
-        if value is None or isinstance(value, datetime):
-            return value
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            # aware (TIMESTAMPTZ columns) -> naive UTC, so it subtracts from naive ones
+            return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
         try:
             ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
             return ts.astimezone(timezone.utc).replace(tzinfo=None) if ts.tzinfo else ts
@@ -268,13 +273,20 @@ class LearningAgent:
     def _record_metrics(self, incident: dict, enriched: dict, agent_actions: list,
                         first_ok_at, false_positive: bool):
         """
+        Metric definitions (proposal §3.9 and the evaluation section, unchanged):
         attack_start_time      the alert's own timestamp (normalizer `timestamp`)
         detection_time         when the Detection Engine published the incident
+                               to the `incidents` topic (incident creation)
         response_start_time    first Response/Containment action (else first action)
-        response_complete_time first verified-OK expected_state, else the last
-                               agent action (incident closed without an
-                               environment change to verify)
-        MTTD = detection - attack start ; MTTR = response complete - detection
+        response_complete_time the FIRST expected_state check the Verification
+                               service confirmed in the real environment
+                               (first_ok_at). Nothing else counts: not the LLM
+                               finishing, not an agent reporting success.
+        MTTD = detection - attack start
+        MTTR = verified - detection; NULL when nothing was verified
+               (mttr_verified FALSE). Incidents that needed no environment change
+               get closure_seconds (closed - detection) instead, a separate
+               number that is never mixed into MTTR.
         All timestamps are naive UTC (containers + Postgres run in UTC).
         """
         incident_id = incident["incident_id"]
@@ -284,13 +296,19 @@ class LearningAgent:
         response_rows = [a for a in agent_actions if a.get("agent_name") in ("response", "containment")]
         first_rows = response_rows or agent_actions
         response_start = first_rows[0].get("executed_at") if first_rows else None
-        response_complete = first_ok_at or (agent_actions[-1].get("executed_at") if agent_actions else None)
+        verified_at = self._parse_ts(first_ok_at) if first_ok_at else None
+        closed_at = self._parse_ts(incident.get("closed_at")) or (
+            self._parse_ts(agent_actions[-1].get("executed_at")) if agent_actions else None)
 
         mttd = max(0.0, (detection - attack_start).total_seconds()) if detection and attack_start else None
-        mttr = (max(0.0, (response_complete - detection).total_seconds())
-                if response_complete and detection else None)
+        mttr = (max(0.0, (verified_at - detection).total_seconds())
+                if verified_at and detection else None)
+        closure = (max(0.0, (closed_at - detection).total_seconds())
+                   if closed_at and detection else None)
 
         plan = self._archived_plan(incident_id)
+        planner, approval_wait = self._planner_and_approval_wait(incident_id)
+        severity_value = incident.get("severity")
         try:
             conn = self._pg_connect()
             try:
@@ -299,8 +317,9 @@ class LearningAgent:
                         """
                         INSERT INTO metrics (incident_id, attack_start_time, detection_time,
                             response_start_time, response_complete_time, mttd_seconds,
-                            mttr_seconds, false_positive, agent_sequence, llm_reasoning)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            mttr_seconds, false_positive, agent_sequence, llm_reasoning,
+                            mttr_verified, closure_seconds, severity, planner, approval_wait_seconds)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (incident_id) DO UPDATE SET
                             attack_start_time = EXCLUDED.attack_start_time,
                             detection_time = EXCLUDED.detection_time,
@@ -311,24 +330,57 @@ class LearningAgent:
                             false_positive = EXCLUDED.false_positive,
                             agent_sequence = EXCLUDED.agent_sequence,
                             llm_reasoning = EXCLUDED.llm_reasoning,
+                            mttr_verified = EXCLUDED.mttr_verified,
+                            closure_seconds = EXCLUDED.closure_seconds,
+                            severity = EXCLUDED.severity,
+                            planner = EXCLUDED.planner,
+                            approval_wait_seconds = EXCLUDED.approval_wait_seconds,
                             recorded_at = NOW()
                         """,
-                        (incident_id, attack_start, detection, response_start, response_complete,
+                        (incident_id, attack_start, detection, response_start, verified_at,
                          mttd, mttr, false_positive, plan.get("agent_sequence") or None,
-                         plan.get("reasoning_summary")),
+                         plan.get("reasoning_summary"), mttr is not None, closure,
+                         severity_value, planner, approval_wait),
                     )
             finally:
                 conn.close()
-            print(f"[learning] metrics {incident_id}: MTTD={mttd}s MTTR={mttr}s FP={false_positive}")
+            print(f"[learning] metrics {incident_id}: MTTD={mttd}s MTTR={mttr}s "
+                  f"(verified={mttr is not None}) closure={closure}s FP={false_positive}")
             log_learning("metrics_recorded", "ok", incident_id,
                          "Time to detect and time to respond saved to the metrics table",
-                         mttd_seconds=mttd, mttr_seconds=mttr, false_positive=false_positive)
+                         mttd_seconds=mttd, mttr_seconds=mttr, mttr_verified=mttr is not None,
+                         closure_seconds=closure, false_positive=false_positive)
             emit(f"learned:{incident_id}", "incident_learned", "Metrics recorded",
-                 [("Time to detect (s)", mttd), ("Time to respond (s)", mttr), ("False alarm", false_positive)],
+                 [("Time to detect (s)", mttd),
+                  ("Time to respond, verified (s)", mttr if mttr is not None else "not verified"),
+                  ("Time to close (s)", closure), ("False alarm", false_positive)],
                  incident_id=incident_id, slack=False)
         except Exception as e:
             print(f"[learning] Could not write metrics for {incident_id}: {e}")
             log_learning("metrics_recorded", "failed", incident_id, f"{type(e).__name__}: {e}")
+
+    def _planner_and_approval_wait(self, incident_id: str):
+        """Which planner made the plan, and how long an analyst approval took
+        (part of MTTR for severity 9-10, reported separately)."""
+        planner = wait = None
+        try:
+            conn = self._pg_connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT planner FROM decision_logs WHERE incident_id = %s "
+                                "ORDER BY id LIMIT 1", (incident_id,))
+                    r = cur.fetchone()
+                    planner = r[0] if r else None
+                    cur.execute("SELECT EXTRACT(EPOCH FROM (MAX(decided_at) - MIN(created_at))) "
+                                "FROM approval_requests WHERE incident_id = %s AND decided_at IS NOT NULL",
+                                (incident_id,))
+                    r = cur.fetchone()
+                    wait = float(r[0]) if r and r[0] is not None else None
+            finally:
+                conn.close()
+        except Exception as e:
+            print(f"[learning] planner/approval lookup failed for {incident_id}: {e}")
+        return planner, wait
 
     # ============================================================
     # PERSIST POSTMORTEM (NEW)
@@ -563,9 +615,8 @@ class LearningAgent:
             return True
         return any(
             row.get("agent_name") == "triage"
-            and (row.get("output") or {}).get(
-                "false_positive_probability", 0
-            ) > 0.7
+            and ((row.get("output") or {}).get(
+                "false_positive_probability") or 0) > 0.7
             for row in agent_actions
         )
 
@@ -679,7 +730,11 @@ Keep it under 300 words.
 """
 
         try:
-            return self.llm.invoke(prompt)
+            # incident planning has priority on the GPU (shared/llm_gate.py)
+            with llm_gate.background() as waited:
+                if waited > 1:
+                    print(f"[learning] post-mortem waited {waited:.0f}s for incident planning to finish")
+                return self.llm.invoke(prompt)
         except Exception as e:
             print(f"[learning] Post-mortem generation raised: {e}")
             return f"Post-mortem generation failed: {e}"
@@ -724,8 +779,7 @@ Keep it under 300 words.
                 continue
 
             fp_prob = (row.get("output") or {}).get(
-                "false_positive_probability", 0
-            )
+                "false_positive_probability") or 0
 
             if fp_prob > 0.5:
                 recommendations.append({

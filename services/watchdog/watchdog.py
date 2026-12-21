@@ -122,6 +122,40 @@ def _in_grace() -> bool:
     return time.time() - STARTED_AT < STARTUP_GRACE_SECONDS
 
 
+def estimated_recovery_seconds(agent_name: str):
+    """Mean of this component's past successful restarts (healing_events),
+    for the 'down' alert. None when it never recovered before."""
+    try:
+        conn = psycopg2.connect(settings.postgres_dsn(), connect_timeout=3)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT AVG(recovery_time_seconds), COUNT(*) FROM (
+                                   SELECT recovery_time_seconds FROM healing_events
+                                   WHERE agent_name = %s AND event_type = 'restart'
+                                     AND recovery_time_seconds IS NOT NULL
+                                   ORDER BY id DESC LIMIT 20) recent""", (agent_name,))
+                avg, n = cur.fetchone()
+                return (round(float(avg), 1), int(n)) if avg is not None else None
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+def container_uptime(container_name: str):
+    """Seconds since the container last started (None if unknown)."""
+    if not docker_client:
+        return None
+    try:
+        c = docker_client.containers.get(container_name)
+        c.reload()
+        started = (c.attrs.get("State") or {}).get("StartedAt") or ""
+        ts = datetime.fromisoformat(started[:26].rstrip("Z") + "+00:00") if started else None
+        return (datetime.now(timezone.utc) - ts).total_seconds() if ts else None
+    except Exception:
+        return None
+
+
 def container_info(container_name: str):
     """(exit_code, status, last 100 log lines)"""
     if not docker_client:
@@ -173,14 +207,27 @@ def heal(name: str, container_name: str, alive_check):
         return
 
     exit_code, status, logs = container_info(container_name)
+    if status in ("created", "restarting", "removing"):
+        # docker compose (or Docker's restart policy) is already handling it
+        print(f"[WATCHDOG] {name} is {status} - leaving it to Docker")
+        return
+    uptime = container_uptime(container_name) if status == "running" else None
+    if uptime is not None and uptime < STARTUP_GRACE_SECONDS:
+        # (re)started moments ago, e.g. by docker compose: still loading,
+        # not dead. Restarting it now would only start the load again.
+        print(f"[WATCHDOG] {name} not answering yet, but its container started {uptime:.0f}s ago - waiting")
+        return
     log_summary = redact((logs or "")[-1500:])
     print(f"[WATCHDOG] {name} DOWN (container={container_name} status={status} exit={exit_code}) "
           f"- restarting")
     _last_restart[name] = now
     episode = f"{name}:{int(_first_miss_time.get(name, now))}"
     attempt = f"{name}:{int(now)}"
+    estimate = estimated_recovery_seconds(name)
     notify(f"down:{episode}", "agent_down", f"{name} is down",
-           [("Container", container_name), ("State", status), ("Exit code", exit_code)],
+           [("Container", container_name), ("State", status), ("Exit code", exit_code),
+            ("Estimated recovery", f"about {estimate[0]}s (mean of the last {estimate[1]} restarts)"
+             if estimate else "unknown (no earlier restart recorded)")],
            "The watchdog is restarting it.")
 
     if not restart_container(container_name):

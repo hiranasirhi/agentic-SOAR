@@ -9,7 +9,7 @@ from typing import Dict, Any
 from langchain_ollama import OllamaLLM
 from agents import notification_delivery
 from shared import settings, slack_client
-from shared import untrusted
+from shared import llm_gate, untrusted
 from shared import thehive_client as hive
 from shared.approvals import run
 from dotenv import load_dotenv
@@ -33,6 +33,8 @@ class NotificationAgent(BaseAgent):
             base_url=settings.OLLAMA_URL,
             temperature=0,
             client_kwargs={"timeout": settings.OLLAMA_TIMEOUT_SECONDS},
+            num_predict=settings.OLLAMA_REPORT_MAX_TOKENS,
+            **settings.ollama_options(),
         )
 
         print(f"[{AGENT_NOTIFICATION}] TheHive: {'configured' if hive.configured() else 'NOT configured'}")
@@ -229,9 +231,13 @@ and agent results.
 
         try:
 
-            report = self.llm.invoke(
-                prompt
-            )
+            # incident planning has priority on the GPU (shared/llm_gate.py)
+            with llm_gate.background() as waited:
+                if waited > 1:
+                    print(f"[{AGENT_NOTIFICATION}] report waited {waited:.0f}s for incident planning")
+                report = self.llm.invoke(
+                    prompt
+                )
 
             return str(report)
 

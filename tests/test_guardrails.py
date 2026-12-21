@@ -53,6 +53,7 @@ def test_llm_prompts_fence_untrusted_data():
     root = Path(__file__).resolve().parents[1]
     expect = {
         "services/orchestrator/react_engine.py": ["untrusted.SYSTEM_RULES", "untrusted.fence(incident", "incident_memory"],
+        "services/orchestrator/planner.py": ["untrusted.SYSTEM_RULES"],
         "services/agents/agents/notification_agent.py": ["SYSTEM_RULES", "fence("],
         "services/agents/agents/learning_agent.py": ["SYSTEM_RULES", "fence("],
     }

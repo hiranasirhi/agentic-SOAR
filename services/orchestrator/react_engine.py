@@ -1,5 +1,6 @@
 # orchestrator/react_engine.py
 
+import threading
 import time
 from langchain_ollama import ChatOllama
 from pydantic import ValidationError
@@ -14,7 +15,9 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.redis import RedisSaver
 from langgraph.types import Command, interrupt
 
-from shared import untrusted
+from orchestrator import planner
+from orchestrator.longpoll import PrioritySlots
+from shared import llm_gate, timing, untrusted
 from shared.constants import (
     AGENT_TRIAGE, AGENT_INVESTIGATION, AGENT_RESPONSE,
     AGENT_CONTAINMENT, AGENT_NOTIFICATION, REDIS_AGENT_HEARTBEAT
@@ -137,23 +140,57 @@ except Exception as e:
 # LLM CLIENT
 # ============================================
 LLM_TIMEOUT_SECONDS = settings.OLLAMA_TIMEOUT_SECONDS
+# Context size and keep-alive are shared with the other Ollama clients
+# (settings.ollama_options). The Decision is < 150 tokens, so num_predict caps
+# a runaway generation.
+LLM_NUM_CTX = settings.OLLAMA_NUM_CTX
+LLM_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "256"))
+# One GPU: concurrent calls only slow each other down and run into the
+# timeout (measured: 4 parallel 14B calls, 70-415 s each). Calls queue here.
+LLM_MAX_CONCURRENCY = max(1, int(os.getenv("LLM_MAX_CONCURRENCY", "1")))
+# Waiters are served by priority: severity 1-8 (auto-respond band, on the
+# MTTR target) before 9-10 (approval-gated: an analyst decides anyway).
+llm_slots = PrioritySlots(LLM_MAX_CONCURRENCY)
 
 llm = ChatOllama(
     model=settings.OLLAMA_MODEL,
     base_url=settings.OLLAMA_URL,
     temperature=0,
+    num_predict=LLM_NUM_PREDICT,
+    **settings.ollama_options(),
     # ChatOllama forwards client_kwargs to the underlying httpx client;
     # a bare timeout= kwarg is not a ChatOllama field.
     client_kwargs={"timeout": LLM_TIMEOUT_SECONDS},
 )
 print(f"[LLM] Ollama {settings.OLLAMA_URL} model={settings.OLLAMA_MODEL} "
-      f"timeout={LLM_TIMEOUT_SECONDS}s")
+      f"timeout={LLM_TIMEOUT_SECONDS}s ctx={LLM_NUM_CTX} max_tokens={LLM_NUM_PREDICT} "
+      f"concurrency={LLM_MAX_CONCURRENCY}")
 
-# Structured-output wrapper: constrains the model to emit a TaskPlan
-# directly instead of free text we then regex-hunt through. Falls back
-# to plain invoke() + extract_json_from_output() below if the
-# installed Ollama/Qwen build doesn't support this reliably.
-structured_llm = llm.with_structured_output(TaskPlan)
+# The model returns a compact Decision (orchestrator/planner.py), constrained
+# by its JSON schema; Python expands it into the TaskPlan.
+decision_llm = llm.with_structured_output(planner.Decision, method="json_schema")
+# Kept for the plain-text fallback path and older callers.
+structured_llm = decision_llm
+
+
+def warmup():
+    """Load the model into memory before the first incident (keep_alive keeps
+    it there). Without this, the first plan also pays the model load time."""
+    # Ollama on Windows sometimes fails the first CUDA load and succeeds on
+    # the next attempt: a few bounded retries.
+    attempts = int(os.getenv("LLM_WARMUP_ATTEMPTS", "4"))
+    for attempt in range(1, attempts + 1):
+        try:
+            t = time.monotonic()
+            with llm_slots.slot(0):
+                llm.invoke("Reply with OK.")
+            print(f"[LLM] warm-up done in {time.monotonic() - t:.1f}s ({settings.OLLAMA_MODEL}, attempt {attempt})")
+            return True
+        except Exception as e:
+            print(f"[LLM] warm-up attempt {attempt}/{attempts} failed: {str(e)[:200]}")
+            time.sleep(min(30, 5 * attempt))
+    print("[LLM] warm-up gave up: plans use the rule-based fallback until Ollama answers")
+    return False
 
 # ============================================
 # WHY THE TOOL-CALLING REACT LOOP WAS REMOVED
@@ -306,6 +343,10 @@ class IncidentState(TypedDict, total=False):
     stage: str
     error: str
 
+    planner: str                # fast_path | policy | llm | llm_revised | fallback
+    policy_reasons: list
+    fp_match: bool
+
     # After planning: how the response part of the plan may proceed
     response_mode: str          # auto | approval | none
     approval_id: str
@@ -446,15 +487,29 @@ def prepare_incident_node(state: IncidentState) -> IncidentState:
         f"similar incidents)"
     )
 
+    timing.record_async(incident_id, "rag_done",
+                        detail={"ms": round(t_rag_elapsed * 1000), "similar": len(similar_incidents)})
+
     # --------------------------------------------------------
     # Agent availability
     # --------------------------------------------------------
     agent_status_block = get_agent_status_block()
 
+    # --------------------------------------------------------
+    # Validated-policy fast path (orchestrator/planner.py)
+    # --------------------------------------------------------
+    fp_match = bool(fp_check.get("is_false_positive_pattern"))
+    eligible, reasons = planner.policy_eligibility(
+        incident, fp_match=fp_match, injection_flags=untrusted.scan(incident),
+        dead_agents=planner.dead_agents_from_status(agent_status_block))
+    print(f"[LANGGRAPH] policy path {'ELIGIBLE' if eligible else 'not eligible'}: {'; '.join(reasons)}")
+
     return {
         "chromadb_context": chromadb_context,
         "agent_status_block": agent_status_block,
-        "stage": "prepared",
+        "policy_reasons": reasons,
+        "fp_match": fp_match,
+        "stage": "prepared_policy" if eligible else "prepared",
     }
     
 # ============================================================
@@ -483,8 +538,18 @@ def fast_path_node(state: IncidentState) -> IncidentState:
 
     return {
         "task_plan": task_plan,
+        "planner": "fast_path",
         "stage": "completed",
     }
+
+
+def policy_path_node(state: IncidentState) -> IncidentState:
+    """Validated playbook for a well-understood pattern (no LLM call)."""
+    incident = state["incident"]
+    plan = planner.policy_plan(incident, state.get("policy_reasons") or [])
+    print(f"[LANGGRAPH] policy_path_node incident={state['incident_id']}: "
+          f"{[a['agent'] for a in plan['actions']]}")
+    return {"task_plan": plan, "planner": "policy", "stage": "completed"}
 
 # ============================================================
 # LANGGRAPH ROUTING
@@ -502,6 +567,10 @@ def route_after_prepare(state: IncidentState) -> str:
         )
         return "fast_path"
 
+    if state.get("stage") == "prepared_policy":
+        print("[LANGGRAPH] Routing to validated policy plan")
+        return "policy_path"
+
     print(
         "[LANGGRAPH] Routing to LLM reasoning"
     )
@@ -511,140 +580,115 @@ def route_after_prepare(state: IncidentState) -> str:
 # LANGGRAPH NODE 2 — LLM REASONING
 # ============================================================
 
+BRIEF_FIELDS = (
+    "incident_id", "rule_id", "rule_description", "rule_level", "mitre_technique", "mitre_tactic",
+    "severity", "composite_severity", "severity_components", "asset_criticality", "hostname",
+    "source_ip", "destination_ip", "destination_port", "username", "user_department",
+    "geo_country", "event_source", "kill_chain_stages", "is_multi_stage", "is_anomaly",
+    "anomaly_score", "fp_discount_applied", "detection_reason", "correlated_event_ids",
+)
+
+
+def incident_brief(incident: dict) -> dict:
+    """What the planner needs, without the bulky raw alert. Prompt size is
+    prefill time on every call; the full alert stays in the incident record."""
+    brief = {k: incident[k] for k in BRIEF_FIELDS if incident.get(k) not in (None, "", [], {})}
+    raw = incident.get("raw_log") or {}
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+    excerpt = {k: data[k] for k in ("srcip", "dstuser", "srcuser", "command", "dest_port") if data.get(k)}
+    win = ((data.get("win") or {}).get("eventdata")) or {}
+    excerpt.update({k: win[k] for k in ("image", "commandLine", "targetImage", "targetUserName") if win.get(k)})
+    if (raw.get("syscheck") or {}).get("path"):
+        excerpt["fim_path"] = raw["syscheck"]["path"]
+    if excerpt:
+        brief["alert_excerpt"] = excerpt
+    if isinstance(brief.get("correlated_event_ids"), list):
+        brief["correlated_event_count"] = len(brief.pop("correlated_event_ids"))
+    return brief
+
+
+_llm_stats = threading.local()
+
+
+def _ask(messages, priority: int = 0):
+    """One decision call. Report writers in other containers hold back while
+    this waits or runs (shared/llm_gate.py); within this process, calls
+    queue on llm_slots by priority."""
+    with llm_gate.urgent():
+        t = time.monotonic()
+        with llm_slots.slot(priority):   # one LLM call at a time on the GPU
+            _llm_stats.wait = getattr(_llm_stats, "wait", 0.0) + time.monotonic() - t
+            t = time.monotonic()
+            try:
+                return decision_llm.invoke(messages)
+            finally:
+                _llm_stats.call = getattr(_llm_stats, "call", 0.0) + time.monotonic() - t
+
+
 def llm_reasoning_node(state: IncidentState) -> IncidentState:
     """
-    Generate a TaskPlan using the prepared incident state.
-
-    Consumes:
-      - incident
-      - chromadb_context
-      - agent_status_block
-
-    Produces:
-      - task_plan
-      - stage
+    Thought -> Action -> Observation, bounded (proposal §3.4):
+      Observations  the prepare node's retrieval: similar incidents, false-positive
+                    history, agent registry (fed in below)
+      Thought       the model's Decision (severity, approval, agents, primitives)
+      Observation   planner.violations(): rules the Decision breaks
+      Thought       ONE revision with those violations (LLM_MAX_REVISIONS)
+    The Decision is expanded into the TaskPlan by planner.expand_decision().
     """
-
     incident = state["incident"]
     incident_id = state["incident_id"]
-
-    print(
-        f"[LANGGRAPH] llm_reasoning_node "
-        f"incident={incident_id}"
-    )
+    print(f"[LANGGRAPH] llm_reasoning_node incident={incident_id}")
 
     # Alert fields and memory hits are attacker-influenced: fenced, never
     # concatenated as free text (shared/untrusted.py).
-    incident_text = untrusted.fence(incident, "current_incident")
-
-    chromadb_context = state.get(
-        "chromadb_context",
-        "",
-    )
-
-    agent_status_block = state.get(
-        "agent_status_block",
-        "",
-    )
-
-    full_input = f"""CURRENT INCIDENT:
-{incident_text}
-
-HISTORICAL CONTEXT FROM MEMORY:
-{untrusted.fence(chromadb_context, "incident_memory") if chromadb_context else "(none)"}
-
-CURRENT AGENT AVAILABILITY:
-{agent_status_block}
-
-Based on the current incident, historical context, and agent availability above, produce a TaskPlan JSON for this incident.
-"""
-
-    # --------------------------------------------------------
-    # Single structured LLM call
-    # --------------------------------------------------------
+    chromadb_context = state.get("chromadb_context", "")
+    agent_status_block = state.get("agent_status_block", "")
+    dead = planner.dead_agents_from_status(agent_status_block)
+    user = (f"CURRENT INCIDENT:\n{untrusted.fence(incident_brief(incident), 'current_incident')}\n\n"
+            f"MEMORY (similar past incidents, false-positive history):\n"
+            f"{untrusted.fence(chromadb_context, 'incident_memory') if chromadb_context else '(none)'}\n\n"
+            f"AGENTS: {'dead: ' + ', '.join(dead) if dead else 'all alive'}\n\n"
+            f"Decide the response for this incident.")
+    messages = [("system", planner.DECISION_SYSTEM_PROMPT), ("user", user)]
 
     t_llm_start = time.monotonic()
-    task_plan_dict = None
-
+    _llm_stats.wait = _llm_stats.call = 0.0
+    planner_name, revisions, problems = "llm", 0, []
     try:
-        print("\nInvoking LLM (structured output)...")
-
-        structured_result = structured_llm.invoke(
-            [
-                ("system", SYSTEM_PROMPT),
-                ("user", full_input),
-            ]
-        )
-
-        # with_structured_output(TaskPlan) may return either
-        # a TaskPlan object or a dict depending on version.
-        task_plan_dict = (
-            structured_result.dict()
-            if hasattr(structured_result, "dict")
-            else dict(structured_result)
-        )
-
-        print(
-            "Structured output parsed successfully."
-        )
-
+        priority = 0 if planner._severity(incident) <= 8 else 1
+        decision = _ask(messages, priority)
+        problems = planner.violations(decision, incident, dead)
+        while problems and revisions < planner.MAX_REVISIONS:
+            revisions += 1
+            print(f"[LANGGRAPH] observation -> revision {revisions}: {problems}")
+            messages = messages + [
+                ("assistant", decision.model_dump_json()),
+                ("user", "OBSERVATION: your decision breaks these rules:\n- " + "\n- ".join(problems)
+                 + "\nReturn a corrected decision as the same JSON object.")]
+            decision = _ask(messages, priority)
+            problems = planner.violations(decision, incident, dead)
+            planner_name = "llm_revised"
+        task_plan_dict = planner.expand_decision(decision, incident)
+        if problems:
+            task_plan_dict["reasoning_summary"] += (
+                f" [policy enforced after review: {'; '.join(problems)}]")
+        print(f"[LANGGRAPH] decision: {decision.model_dump()}")
     except Exception as e:
-        print(
-            f"Structured output failed: {e}"
-        )
-        print(
-            "Falling back to plain invoke + "
-            "text extraction..."
-        )
+        print(f"[LANGGRAPH] LLM decision failed ({type(e).__name__}: {e}) - rule-based fallback plan")
+        task_plan_dict = build_fallback_plan_dict(incident)
+        planner_name = "fallback"
 
-        try:
-            response = llm.invoke(
-                [
-                    ("system", SYSTEM_PROMPT),
-                    ("user", full_input),
-                ]
-            )
-
-            output = response.content
-
-            print(
-                f"\nLLM Output:\n{output}"
-            )
-
-            task_plan_dict = extract_json_from_output(
-                output,
-                incident,
-            )
-
-        except Exception as e2:
-            print(
-                f"Plain invoke also failed: {e2}"
-            )
-            print(
-                "Using fallback rule-based plan"
-            )
-
-            task_plan_dict = (
-                build_fallback_plan_dict(
-                    incident
-                )
-            )
-
-    t_llm_elapsed = (
-        time.monotonic() - t_llm_start
-    )
-
-    print(
-        f"[TIMING] llm_call="
-        f"{t_llm_elapsed*1000:.0f}ms"
-    )
-
-    # --------------------------------------------------------
-    # Return state to LangGraph
-    # --------------------------------------------------------
+    t_llm_elapsed = time.monotonic() - t_llm_start
+    print(f"[TIMING] llm_total={t_llm_elapsed*1000:.0f}ms queue={_llm_stats.wait*1000:.0f}ms "
+          f"inference={_llm_stats.call*1000:.0f}ms revisions={revisions}")
+    timing.record_async(incident_id, "llm_done", detail={
+        "ms": round(t_llm_elapsed * 1000), "queue_ms": round(_llm_stats.wait * 1000),
+        "inference_ms": round(_llm_stats.call * 1000), "revisions": revisions, "planner": planner_name,
+        "model": settings.OLLAMA_MODEL, "violations_left": problems})
 
     return {
         "task_plan": task_plan_dict,
+        "planner": planner_name,
         "stage": "llm_completed",
     }
 
@@ -819,6 +863,8 @@ def build_incident_graph():
         fast_path_node,
     )
 
+    workflow.add_node("policy_path", policy_path_node)
+
     workflow.add_node(
         "llm_reasoning",
         llm_reasoning_node,
@@ -847,9 +893,11 @@ def build_incident_graph():
         route_after_prepare,
         {
             "fast_path": "fast_path",
+            "policy_path": "policy_path",
             "llm_reasoning": "llm_reasoning",
         },
     )
+    workflow.add_edge("policy_path", "triage_gate")
 
     # --------------------------------------------------------
     # Fast path skips the LLM
@@ -951,6 +999,8 @@ def run_react_loop(incident: dict) -> dict:
             f"LangGraph completed without TaskPlan "
             f"for incident {incident_id}"
         )
+    task_plan = dict(task_plan)
+    task_plan["_planner"] = result.get("planner") or "langgraph"
 
     print(
         f"[LANGGRAPH] Incident processing completed: "

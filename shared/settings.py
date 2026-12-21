@@ -84,3 +84,23 @@ ORCHESTRATOR_URL = env("ORCHESTRATOR_URL", default="http://orchestrator:8000").r
 OLLAMA_URL = env("OLLAMA_URL", "OLLAMA_BASE_URL", default="http://host.docker.internal:11434")
 OLLAMA_MODEL = env("OLLAMA_MODEL", default="qwen2.5:14b")
 OLLAMA_TIMEOUT_SECONDS = env_int("OLLAMA_TIMEOUT_SECONDS", default=120)
+# One context size for every Ollama client (orchestrator, learning,
+# notification). Ollama reloads the model when callers ask for different
+# sizes, which costs ~10 s each time; 8192 holds every prompt PROTEGO sends.
+# 0 = the Ollama server's default.
+OLLAMA_NUM_CTX = env_int("OLLAMA_NUM_CTX", default=8192)
+OLLAMA_KEEP_ALIVE = env("OLLAMA_KEEP_ALIVE", default="24h")
+
+
+# Report writers (notification, learning) get an output cap: while one of them
+# generates, an incident decision waits for the GPU (shared/llm_gate.py).
+OLLAMA_REPORT_MAX_TOKENS = env_int("OLLAMA_REPORT_MAX_TOKENS", default=600)
+
+
+def ollama_options() -> dict:
+    """Keyword arguments shared by every ChatOllama / OllamaLLM client."""
+    opts = {"keep_alive": OLLAMA_KEEP_ALIVE}
+    if OLLAMA_NUM_CTX > 0:
+        opts["num_ctx"] = OLLAMA_NUM_CTX
+    return opts
+

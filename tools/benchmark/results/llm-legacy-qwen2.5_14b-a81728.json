@@ -1,0 +1,41 @@
+{
+  "summary": {
+    "design": "legacy full TaskPlan",
+    "model": "qwen2.5:14b",
+    "num_ctx": 8192,
+    "calls": 4,
+    "errors": 0,
+    "mean_s": 43.18,
+    "max_s": 43.91
+  },
+  "calls": [
+    {
+      "case": "ssh_bruteforce_sev8",
+      "run": 0,
+      "seconds": 43.78,
+      "severity": 8,
+      "approval_required": false
+    },
+    {
+      "case": "ssh_bruteforce_sev8",
+      "run": 1,
+      "seconds": 43.0,
+      "severity": 8,
+      "approval_required": false
+    },
+    {
+      "case": "root_privesc_sev9",
+      "run": 0,
+      "seconds": 42.04,
+      "severity": 9,
+      "approval_required": true
+    },
+    {
+      "case": "root_privesc_sev9",
+      "run": 1,
+      "seconds": 43.91,
+      "severity": 9,
+      "approval_required": true
+    }
+  ]
+}

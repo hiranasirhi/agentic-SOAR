@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from agents.base_agent import BaseAgent
 from shared import settings
 from shared.constants import AGENT_CONTAINMENT
-from shared.lab import block_policy, load_inventory, ssh_exec
+from shared.lab import block_policy, load_inventory, ssh_exec, ssh_reachable, ufw_denies
 
 load_dotenv()
 
@@ -48,10 +48,14 @@ class ContainmentAgent(BaseAgent):
     # ============================================================
 
     def _block_on_vm(self, vm: dict, malicious_ip: str) -> dict:
+        if not ssh_reachable(vm):
+            print(f"[{AGENT_CONTAINMENT}]   {vm['name']}: FAILED unreachable (SSH port)")
+            return {"vm": vm["name"], "vm_ip": vm["host"], "success": False, "unreachable": True,
+                    "error": "host unreachable (SSH port did not answer)"}
         ip = shlex.quote(malicious_ip)
         ok, out = ssh_exec(vm, f"sudo -n ufw insert 1 deny from {ip} to any")
         _, status = ssh_exec(vm, "sudo -n ufw status")
-        present = malicious_ip in status
+        present = ufw_denies(malicious_ip, status)
         result = {"vm": vm["name"], "vm_ip": vm["host"], "success": present}
         if not present:
             result["error"] = (out or status).strip()[:300]
@@ -73,10 +77,13 @@ class ContainmentAgent(BaseAgent):
         }
 
     def verify_containment(self, malicious_ip: str, vms: list) -> dict:
-        results = []
-        for vm in vms:
+        def check(vm):
+            if not ssh_reachable(vm):
+                return {"vm": vm["name"], "vm_ip": vm["host"], "rule_present": False, "unreachable": True}
             _, status = ssh_exec(vm, "sudo -n ufw status")
-            results.append({"vm": vm["name"], "vm_ip": vm["host"], "rule_present": malicious_ip in status})
+            return {"vm": vm["name"], "vm_ip": vm["host"], "rule_present": ufw_denies(malicious_ip, status)}
+        with ThreadPoolExecutor(max_workers=max(1, min(8, len(vms) or 1))) as pool:
+            results = list(pool.map(check, vms))
         return {
             "action": "verify_containment",
             "success": all(r["rule_present"] for r in results),

@@ -76,7 +76,10 @@ agents / orchestrator + VMs). It now runs on **one host** from a single
 2. **Planning.**
    - The orchestrator takes a dedup lock and sets `orchestrator:inflight:{id}`.
    - It stores `incident:{id}` in Redis and inserts the incident into Postgres.
-   - It runs the LangGraph flow (prepare → fast path or LLM reasoning → validate). The flow is checkpointed in Redis, so a crash resumes mid-reasoning.
+   - It runs the LangGraph flow (prepare → fast path | validated policy | LLM reasoning → validate). The flow is checkpointed in Redis, so a crash resumes mid-reasoning.
+     - **Fast path** (severity 1-3): triage + notification, no LLM.
+     - **Validated policy** (`services/orchestrator/planner.py`): a known technique with a playbook, severity 4-8, single stage, no anomaly, no critical asset, no privileged account, no false-positive match, no injection flags. No LLM. Turn off with `POLICY_FAST_PATH=false`.
+     - **LLM** (everything else): `qwen2.5:14b` returns a compact decision (severity, approval, agents, primitives, reasoning) that Python expands into the plan. Rule violations go back to the model as an observation for one revision turn.
    - If Ollama is unavailable, it falls back to a rule-based plan.
 3. **Safety nets.** Python enforces the required agents for each severity band:
    - 1-3: triage + notification
@@ -85,7 +88,8 @@ agents / orchestrator + VMs). It now runs on **one host** from a single
    - 9-10: the same, with approval required
    Notification always runs last, so it can report the final outcome.
 4. **Dispatch.**
-   - Agents poll `GET /agents/{name}/tasks` and receive one task at a time, once its dependencies have finished.
+   - Agents long-poll `GET /agents/{name}/tasks?wait=20` and receive one task at a time, once its dependencies have finished. The request returns as soon as a task is ready (`AGENT_LONG_POLL_SECONDS`, `0` = plain polling).
+   - Triage and investigation run in parallel. Response and containment wait for both.
    - A failed task immediately cancels the tasks that depend on it (cascade).
    - Triage and investigation findings (`confirmed_severity`, `ti_confidence`, lateral movement) are merged into the incident, so later agents receive them.
 5. **Human in the loop.**
@@ -100,11 +104,12 @@ agents / orchestrator + VMs). It now runs on **one host** from a single
    - `containment` blocks the attacker on every VM marked `"firewall": true`.
    - Both write `expected_state` rows.
 7. **Verification.**
-   - `verification` re-checks every change at T+0, T+5 and T+15 minutes.
+   - `verification` re-checks every change at T+0, T+5 and T+15 minutes. An agent that records a change wakes it, so the T+0 check runs at once. A UFW block counts only when the kernel rule is present; when the attacker is a lab VM (`ATTACKER_VM_NAME`), it must also fail to connect.
    - On the first drift it re-applies the change. On the second it escalates (Slack, `alerts:drift_detected`, `healing_events`).
 8. **Close and learn.**
    - When every task is finished, the plan is archived and the incident is closed.
-   - `learning` then writes the `metrics` row (MTTD/MTTR) and stores the incident in ChromaDB.
+   - `learning` then writes the `metrics` row and stores the incident in ChromaDB. MTTR runs from incident creation to the first check Verification confirmed in the environment. An incident with nothing verified has no MTTR (`mttr_verified = false`); its time to close is stored separately (`closure_seconds`).
+   - Every stage is timed in `incident_timings` (from the alert's own timestamp to `closed`). See `GET /api/metrics/latency` and the dashboard's Metrics page.
    - It also writes a post-mortem and rule-tuning recommendations, and marks the incident `learned`.
 
 ## Safety rules
@@ -198,6 +203,15 @@ Orchestrator endpoints (all need `Authorization: Bearer <dashboard session>`): `
 .\tools\run-tools.ps1 -Task self-healing -Agent all       # kill each agent, measure watchdog recovery
 ```
 
+**Replay benchmark** (`tools/benchmark`). This replays the 12 scenarios as Wazuh-shaped alerts into `raw-alerts`, then follows every incident to verification and close. It reports precision, recall and F1, MTTD/MTTR percentiles and the per-stage breakdown, split by environment. Slow and failed runs are included.
+
+```bash
+docker compose --profile tools run --rm bench --fixtures lab --benign --repeat 3 --label full
+docker compose --profile tools run --rm bench --fixtures lab --linux-host linux-sim   # lab-sim victim, see deploy/labsim
+```
+
+Results go to `tools/benchmark/results/`. The lab benchmark also runs as a manual or scheduled workflow on a self-hosted lab runner (`.github/workflows/lab-benchmark.yml`). Push ingestion from Wazuh, as an alternative to polling, is in `deploy/wazuh/`.
+
 The harness switches modes itself:
 - It stops the orchestrator and starts `baseline-dispatcher`, which answers under the same `orchestrator` hostname.
 - It pauses the watchdog's orchestrator check while in baseline mode.
@@ -213,6 +227,9 @@ The harness switches modes itself:
 | PostgreSQL and ChromaDB backups, restore | [docs/BACKUP_AND_RESTORE.md](docs/BACKUP_AND_RESTORE.md) |
 | TheHive connection, licence, health check | [docs/THEHIVE_INTEGRATION.md](docs/THEHIVE_INTEGRATION.md) |
 | Logo files | [docs/LOGO_ASSETS.md](docs/LOGO_ASSETS.md) |
+| Proposal compliance audit | [docs/PROPOSAL_COMPLIANCE_AUDIT.md](docs/PROPOSAL_COMPLIANCE_AUDIT.md) |
+| MTTD/MTTR optimisation, measurements | [docs/PERFORMANCE_OPTIMIZATION_REPORT.md](docs/PERFORMANCE_OPTIMIZATION_REPORT.md) |
+| Remaining work | [docs/REMAINING_WORK.md](docs/REMAINING_WORK.md) |
 
 ## Testing
 
@@ -254,3 +271,6 @@ tools/                    mock producers, evaluation harness, baseline dispatche
 | `db-migrate` exits 2: `password authentication failed` | The `postgres-data` volume was created with another password. Reset it in place: `docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "ALTER USER \"$POSTGRES_USER\" WITH PASSWORD '"'"'$POSTGRES_PASSWORD'"'"'"'` |
 | Orchestrator logs `model '...' not found` | `ollama pull <OLLAMA_MODEL>`. Until then plans come from the rule-based fallback and Notification writes a template report. |
 | ChromaDB `Nothing found on disk` after seeding | `docker compose restart orchestrator` (`start.ps1 -Seed` does this). |
+| `docker compose up -d --build <service>` fails with "container is running" or "name already in use" | The watchdog restarted the container while Compose was replacing it. Pause it for the redeploy: `docker compose exec redis redis-cli set watchdog:paused:orchestrator 1 EX 600` (use the agent's name for an agent), redeploy, then `... del watchdog:paused:orchestrator`. If a container was left named `<id>_<name>`, remove it with `docker rm -f`. |
+| Ollama `0xc0000409` / "CUDA error: shared object initialization failed" | On some Windows/Ollama builds, `qwen2.5:14b` fails to load with small contexts (2048, 4096). Keep `OLLAMA_NUM_CTX=8192` (the default); the orchestrator's warm-up retries. |
+| LLM plans time out while reports are being written | Incident planning has priority on the GPU (`shared/llm_gate.py`). Check that notification and learning are on the current build, and look at `OLLAMA_REPORT_MAX_TOKENS`. |

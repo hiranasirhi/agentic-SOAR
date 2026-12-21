@@ -468,7 +468,8 @@ def rule_tuning(limit: int = 50):
 @app.get("/api/metrics/mttd_mttr")
 def get_mttd_mttr(days: int = 7):
     rows = query("""
-        SELECT m.incident_id, m.recorded_at, m.mttd_seconds, m.mttr_seconds,
+        SELECT m.incident_id, m.recorded_at, m.mttd_seconds,
+               CASE WHEN m.mttr_verified THEN m.mttr_seconds END AS mttr_seconds,
                m.false_positive, i.severity, i.mitre_technique
         FROM metrics m
         LEFT JOIN incidents i ON i.incident_id = m.incident_id
@@ -487,7 +488,7 @@ def get_mttd_mttr(days: int = 7):
     return {
         "incidents": data,
         "avg_mttd_seconds": _avg([d["mttd_seconds"] for d in data]) or 0,
-        "avg_mttr_seconds": _avg([d["mttr_seconds"] for d in data]) or 0,
+        "avg_mttr_seconds": _avg([d["mttr_seconds"] for d in data if d["mttr_seconds"] is not None]) or 0,
     }
 
 
@@ -497,8 +498,12 @@ def metrics_summary(days: int = 7):
     m = query("""
         SELECT COUNT(*) AS incidents_measured,
                AVG(mttd_seconds) AS avg_mttd_seconds,
-               AVG(mttr_seconds) AS avg_mttr_seconds,
-               PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY mttr_seconds) AS median_mttr_seconds,
+               AVG(mttr_seconds) FILTER (WHERE mttr_verified) AS avg_mttr_seconds,
+               PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY mttr_seconds)
+                   FILTER (WHERE mttr_verified) AS median_mttr_seconds,
+               COUNT(*) FILTER (WHERE mttr_verified) AS mttr_verified_count,
+               COUNT(*) FILTER (WHERE mttr_verified IS NULL AND mttr_seconds IS NOT NULL) AS mttr_legacy_count,
+               AVG(closure_seconds) AS avg_closure_seconds,
                SUM(CASE WHEN false_positive THEN 1 ELSE 0 END) AS false_positives
         FROM metrics WHERE recorded_at >= %s
     """, (since,), one=True) or {}
@@ -522,8 +527,95 @@ def metrics_summary(days: int = 7):
         "avg_mttd_seconds": round(m["avg_mttd_seconds"], 2) if m.get("avg_mttd_seconds") is not None else None,
         "avg_mttr_seconds": round(m["avg_mttr_seconds"], 2) if m.get("avg_mttr_seconds") is not None else None,
         "median_mttr_seconds": m.get("median_mttr_seconds"),
+        # MTTR counts only responses the Verification service confirmed in the
+        # environment. Rows written before that rule (mttr_verified NULL) may
+        # hold an unverified time: counted here, not averaged.
+        "mttr_verified_count": int(m.get("mttr_verified_count") or 0),
+        "mttr_legacy_unverified_rows": int(m.get("mttr_legacy_count") or 0),
+        "avg_closure_seconds": round(m["avg_closure_seconds"], 2) if m.get("avg_closure_seconds") is not None else None,
         "false_positive_rate": round(fps / measured, 4) if measured else None,
         "healing": healing,
+    }
+
+
+# Segments over incident_timings (shared/timing.py). MTTD and MTTR use the
+# proposal's definitions: MTTD ends when the incident is published to the
+# `incidents` topic (detection_out); MTTR runs from there to the first
+# environment check the Verification service confirmed (verified_ok).
+LATENCY_SEGMENTS = [
+    ("mttd", "Time to detect (MTTD)", "attack_event", "detection_out"),
+    ("ingest", "Alert to PROTEGO (Wazuh -> poller)", "attack_event", "poller_fetched"),
+    ("pipeline", "Pipeline (normalize + enrich + rules)", "normalizer_in", "detection_out"),
+    ("normalizer", "Normalizer", "normalizer_in", "normalizer_out"),
+    ("enricher", "Enricher", "enricher_in", "enricher_out"),
+    ("detection", "Detection engine", "detection_in", "detection_out"),
+    ("to_orchestrator", "Kafka -> orchestrator", "detection_out", "orchestrator_received"),
+    ("planning", "Planning (memory + policy/LLM)", "orchestrator_received", "plan_ready"),
+    ("rag", "Memory retrieval (RAG)", "plan_started", "rag_done"),
+    ("llm", "LLM decision", "rag_done", "llm_done"),
+    ("triage", "Triage (from plan)", "plan_ready", "triage_done"),
+    ("investigation", "Investigation (from plan)", "plan_ready", "investigation_done"),
+    ("approval_wait", "Analyst approval wait", "approval_requested", "approval_decided"),
+    ("response", "Response action (from plan)", "plan_ready", "response_done"),
+    ("containment", "Containment action (from plan)", "plan_ready", "containment_done"),
+    ("mttr", "Time to respond, verified (MTTR)", "detection_out", "verified_ok"),
+    ("closure", "Time to close", "detection_out", "closed"),
+]
+
+
+def _pct(values, q):
+    if not values:
+        return None
+    v = sorted(values)
+    k = (len(v) - 1) * q
+    lo, hi = int(k), min(int(k) + 1, len(v) - 1)
+    return round(v[lo] + (v[hi] - v[lo]) * (k - lo), 3)
+
+
+@app.get("/api/metrics/latency")
+def metrics_latency(days: int = 7):
+    """Per-stage latency of real incidents (incident_timings): count, mean,
+    median, p90, p95, max per segment, overall and by severity band. Only
+    incidents with both end points recorded count for a segment; nothing is
+    dropped for being slow."""
+    since = datetime.utcnow() - timedelta(days=days)
+    rows = query("""
+        SELECT t.incident_id, t.stage, EXTRACT(EPOCH FROM t.ts) AS ts, i.severity
+        FROM incident_timings t
+        JOIN incidents i ON i.incident_id = t.incident_id
+        WHERE i.created_at >= %s
+    """, (since,))
+    incidents = {}
+    for r in rows:
+        inc = incidents.setdefault(r["incident_id"], {"severity": r["severity"], "ts": {}})
+        inc["ts"][r["stage"]] = float(r["ts"])
+
+    def stats(vals):
+        return {"n": len(vals), "mean": round(sum(vals) / len(vals), 3) if vals else None,
+                "median": _pct(vals, 0.5), "p90": _pct(vals, 0.9), "p95": _pct(vals, 0.95),
+                "max": round(max(vals), 3) if vals else None}
+
+    def segment_values(selected, a, b):
+        return [i["ts"][b] - i["ts"][a] for i in selected
+                if a in i["ts"] and b in i["ts"] and i["ts"][b] >= i["ts"][a]]
+
+    groups = {"all": list(incidents.values()),
+              "severity_1_8": [i for i in incidents.values() if (i["severity"] or 0) <= 8],
+              "severity_9_10": [i for i in incidents.values() if (i["severity"] or 0) >= 9]}
+    out = {}
+    for gname, sel in groups.items():
+        out[gname] = [{"key": k, "label": label, "from": a, "to": b, **stats(segment_values(sel, a, b))}
+                      for k, label, a, b in LATENCY_SEGMENTS]
+    verified = sum(1 for i in incidents.values() if "verified_ok" in i["ts"])
+    responded = sum(1 for i in incidents.values() if "response_done" in i["ts"] or "containment_done" in i["ts"])
+    return {
+        "window_days": days,
+        "incidents_with_timings": len(incidents),
+        "responded": responded,
+        "verified": verified,
+        "targets": {"mttd": 60, "pipeline": 15, "mttr": 480},
+        "segments": out["all"],
+        "by_severity": {"1-8": out["severity_1_8"], "9-10": out["severity_9_10"]},
     }
 
 
@@ -881,7 +973,7 @@ def metrics_trend(days: int = 30):
     return {
         "days": query("""
             SELECT date_trunc('day', recorded_at) AS t, COUNT(*) AS measured,
-                   AVG(mttd_seconds) AS mttd, AVG(mttr_seconds) AS mttr,
+                   AVG(mttd_seconds) AS mttd, AVG(mttr_seconds) FILTER (WHERE mttr_verified) AS mttr,
                    AVG(CASE WHEN false_positive THEN 1.0 ELSE 0.0 END) AS fp_rate
             FROM metrics WHERE recorded_at >= %s GROUP BY 1 ORDER BY 1""", (since,)),
         "volume": query("""

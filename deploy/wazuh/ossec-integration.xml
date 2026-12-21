@@ -1,0 +1,15 @@
+<!--
+  Add inside <ossec_config> of /var/ossec/etc/ossec.conf on the Wazuh manager.
+  hook_url: the PROTEGO host as the manager VM sees it (VirtualBox host-only
+            adapter, usually 192.168.56.1) and INGEST_PORT (8090).
+  api_key : the INGEST_TOKEN value from PROTEGO's .env.
+  level   : only alerts at this level or above are pushed; everything is
+            still indexed, and the poller still reads the indexer.
+-->
+<integration>
+  <name>custom-protego</name>
+  <hook_url>http://192.168.56.1:8090/wazuh/alert</hook_url>
+  <api_key>REPLACE_WITH_INGEST_TOKEN</api_key>
+  <level>3</level>
+  <alert_format>json</alert_format>
+</integration>
