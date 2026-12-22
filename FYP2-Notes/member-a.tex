@@ -1,0 +1,314 @@
+\newcommand{\MemberTitle}{Member A: Detect \& Protect}
+\input{style}
+\begin{document}
+\titleblock{You turn raw security alerts into trustworthy incidents, and you keep the platform itself safe, running and honest about its results.}{%
+\textbf{Your story for the panel.} ``Nothing in PROTEGO is better than the data it receives. My part makes sure that the right alerts become incidents, that only the right people get in, and that nobody has to take our word for a result, because the system checks it.''}
+
+\tableofcontents
+
+\section{How much you need to know}
+Three levels are used in these notes.
+\begin{itemize}
+\item \lvE{} Explain it from memory, draw it, and defend why it was built this way. Expect follow-up questions.
+\item \lvU{} Describe how it works in a few sentences. You may look up exact values.
+\item \lvA{} Say in one sentence what it is and which member owns it.
+\end{itemize}
+\begin{tablesize}
+\begin{longtable}{|L{0.26}|C{0.18}|L{0.56}|}
+\hline\headrow\thead{Topic}&\thead{Level}&\thead{You are ready when you can\ldots}\\\hline\endhead
+Data pipeline&\lvE&Draw the five topics and say what each service adds or removes\\\hline
+Detection engine&\lvE&Explain how an alert gets a technique, a severity and a group\\\hline
+Severity formula&\lvE&Calculate a severity for an example the panel invents\\\hline
+Isolation Forest&\lvE&Explain the idea in plain words, our settings, and why it is unproven\\\hline
+Verification&\lvE&Say why ``the command ran'' is not proof, and what happens at 0, 5 and 15 minutes\\\hline
+Watchdog&\lvE&Describe the 30-second recovery step by step\\\hline
+Experiments and results&\lvE&Give each main number with its sample size and its limit\\\hline
+Sign-in, two-step verification&\lvE&Describe a sign-in from password to session, and the attacks it resists\\\hline
+Single sign-on, HTTPS&\lvU&Explain what OIDC, PKCE and the proxy are for\\\hline
+Database, Docker, backup&\lvU&Name the main tables, the stores and the backup routine\\\hline
+Public website, account pages&\lvU&Show them and name the library used\\\hline
+Dead-letter queue, pipeline monitor&\lvU&Say what problem each one prevents\\\hline
+Planning, memory, approval (Member B)&\lvA&Say what happens to your incident next\\\hline
+Agents, dashboard API (Member C)&\lvA&Say who makes the changes that you verify\\*\lastline
+\end{longtable}
+\end{tablesize}
+
+\input{common}
+
+\section{The data pipeline \lvE}
+\fitfig{pipeline}{Your services (boxes) and the Kafka topics between them (cylinders)}
+
+\textbf{Why Kafka?} It separates the services. If detection is slow or restarts, alerts wait in the topic and are not lost, and two services can read the same events independently. We use one partition per topic because there is one host and order matters more than volume.
+
+\subsection{Poller}
+\begin{itemize}
+\item Asks the Wazuh indexer for new alerts every \textbf{2 seconds}, up to 500 at a time, page by page.
+\item Looks back \textbf{30 seconds} each time, because alerts can be indexed late. It remembers the last 50,000 identifiers so that the overlap creates no repeats.
+\item Saves its position on a volume, so it continues where it stopped after a restart.
+\item Can also receive alerts pushed by Wazuh. That door stays closed unless a secret token is configured.
+\end{itemize}
+\files{\path{services/wazuh-poller/}}
+
+\subsection{Normaliser}
+\begin{itemize}
+\item Converts three formats (Wazuh, Suricata, UFW) into \textbf{one validated schema}, using Pydantic. Every later service can then trust the field names and types.
+\item Uses the time of the alert itself in UTC, not the time of arrival.
+\item Drops known noise, such as ordinary session open and close messages.
+\item Drops repeats in two ways: same identifier, or same \textbf{SHA-256 fingerprint} (source, rule, addresses, port, host, user) within \textbf{60 seconds}.
+\item Sends anything invalid to \code{failed-events}.
+\end{itemize}
+\files{\path{services/normalizer/}, \path{shared/}}
+
+\subsection{Enricher}
+Adds four kinds of context: importance of the machine (from \code{assets.json}), department of the user (from Active Directory, remembered for 5 minutes), location of the address (GeoIP), and a technique hint. A private address is marked ``Internal'' and never sent to an online service. If Active Directory is down, the enricher stops asking for 60 seconds so that the pipeline stays fast.
+\begin{careful}
+The GeoIP database is not installed at present, so public addresses have no location. The department lookup works in code but has not been verified with a real login.
+\end{careful}
+\files{\path{services/enricher/main.py}, \path{services/enricher/assets.json}}
+
+\subsection{Supporting services \lvU}
+\begin{tablesize}
+\begin{longtable}{|L{0.23}|L{0.42}|L{0.35}|}
+\hline\headrow\thead{Service}&\thead{What it does}&\thead{Problem it prevents}\\\hline\endhead
+ES writer&Copies enriched events to a searchable index&Member C's investigation agent could not rebuild a 24-hour timeline\\\hline
+Dead-letter queue handler&Stores failed events with the reason in PostgreSQL&One bad message would block the queue or vanish without a trace\\\hline
+Pipeline monitor&Every 60 s, sends a marker through the whole pipeline and checks the backlog. The marker should return within 30 s, and a backlog above 100 raises a warning&A service that is ``running'' but no longer processing would go unnoticed\\*\lastline
+\end{longtable}
+\end{tablesize}
+
+\section{The detection engine \lvE}
+\subsection{From event to technique}
+The engine tries these in order and stops at the first match:
+\begin{enumerate}
+\item \textbf{Wazuh rule number}, for example 5763 $\rightarrow$ T1110. This is the most reliable.
+\item \textbf{Longest matching keyword} in the rule description. It counts only at Wazuh level 7 or higher, because words alone are weak evidence.
+\item \textbf{File path}, for file integrity alerts (rules 550, 553, 554): a change to a sensitive file becomes T1565.
+\item \textbf{Isolation Forest}, only for network events that no rule explains.
+\end{enumerate}
+
+\subsection{From technique to incident}
+\begin{itemize}
+\item \textbf{Is it worth an incident?} Compliance messages are dropped. Mapped rules and our own rules (numbers from 100000) are accepted.
+\item \textbf{Grouping:} the same source and technique within \textbf{60 seconds} join one incident, so 500 login failures become one item of work.
+\item \textbf{Correlation:} the stages seen from one source over \textbf{15 minutes} are counted. Two or more raise the severity ($K$ in the formula).
+\item \textbf{False alarms:} a pattern that analysts marked as false loses 2 points. It is not hidden.
+\end{itemize}
+
+\subsection{The twelve scenarios}
+\begin{tablesize}
+\begin{longtable}{|L{0.36}|L{0.14}|L{0.36}|L{0.14}|}
+\hline\headrow\thead{Linux}&\thead{Technique}&\thead{Windows}&\thead{Technique}\\\hline\endhead
+SSH brute force&T1110&RDP brute force&T1110\\\hline
+Port scan&T1046&PowerShell abuse&T1059.001\\\hline
+Privilege escalation (sudo)&T1068&Privilege escalation&T1068\\\hline
+Reverse shell&T1059&Scheduled task&T1053\\\hline
+Critical file changed&T1565&Credential dumping (LSASS)&T1003\\\hline
+Lateral movement&T1021&Data exfiltration&T1041\\*\lastline
+\end{longtable}
+\end{tablesize}
+\begin{careful}
+Four of the eleven real Linux incidents had no technique, because T1486 (encryption) and T1059.004 (Unix shell) are missing from the table. They were still raised as incidents. Extending the table is future work.
+\end{careful}
+\files{\path{services/detection-engine/}, above all \path{mitre_rules.json}}
+
+\section{Machine learning: Isolation Forest \lvE}
+\textbf{The idea.} Build many random trees that keep splitting the data. A normal point sits among many others and needs many splits to be separated. An unusual point is separated after only a few. A short average path therefore means ``anomaly''. The model needs no labelled attacks, which suits security data.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.30}|L{0.70}|}
+\hline\headrow\thead{Setting}&\thead{Our value and reason}\\\hline\endhead
+Trees&100, the usual default. More trees mainly cost time\\\hline
+Contamination&0.05: we assume about 5\% of the training data is unusual\\\hline
+Features&14 network features in the style of CICIDS2017, scaled to the same range\\\hline
+Training data&5,000 rows of \textbf{synthetic} normal traffic, created when the image is built\\\hline
+Threshold&A score above 0.35 marks an anomaly\\\hline
+Random state&42, so that training gives the same model every time\\*\lastline
+\end{longtable}
+\end{tablesize}
+\begin{say}
+Rules find what we already know. The Isolation Forest is a second net for network traffic that no rule explains. It runs in our system, but I want to be clear that it was trained on synthetic traffic, and no stored incident has been raised by it so far. A script to train it on CICIDS2017 exists, and comparing the two models is future work.
+\end{say}
+\files{\path{services/detection-engine/train_model.py}, \path{detection.py} in the same folder}
+
+\section{Security of the platform}
+\subsection{Sign-in and sessions \lvE}
+Learn the sign-in as five steps:
+\begin{enumerate}
+\item The user sends name and password over HTTPS. At most \textbf{8 failures per minute} are allowed from one address, and 40 in total.
+\item The password is compared with a salted \textbf{scrypt} hash. Unknown users take equally long, so nobody can find valid names by timing.
+\item If two-step verification is on, a short-lived cookie (5 minutes, one use) allows only the second step.
+\item The user enters a six-digit code from an authenticator app.
+\item The server issues a signed session cookie that scripts in the page cannot read. It ends after 60 minutes without use, or after 12 hours at most.
+\end{enumerate}
+\textbf{Roles:} viewer (read only) $<$ analyst (also decides on actions) $<$ administrator (also manages users). A new account starts as a pending viewer until an administrator accepts it. Passwords need at least 12 characters with letters and a number.
+
+\subsection{Two-step verification \lvE}
+We use \textbf{TOTP} (RFC 6238). Server and phone share a secret and calculate the same code from the current time. One step of clock difference is accepted. Each code works once, and five wrong codes in five minutes block further tries. The secret is stored \textbf{encrypted}, and the ten recovery codes are stored as keyed hashes that work once.
+
+\textbf{Why encrypt one and hash the other?} The server must read the TOTP secret again to calculate codes, so a one-way hash is impossible. A recovery code only has to be compared, so a hash is enough and is safer.
+
+\subsection{Single sign-on, HTTPS and audit log \lvU}
+\begin{itemize}
+\item \textbf{OpenID Connect} lets an organisation use its own identity provider (we include Keycloak as an option). We use the Authorization Code flow with \textbf{PKCE}, which makes a stolen code useless. We check signature, issuer, audience and nonce of the token.
+\item A single sign-on user is never made administrator by default and is never joined to a local account with the same name.
+\item \textbf{Caddy} is the only entrance. It provides HTTPS and redirects HTTP. Internal ports are bound to the local machine.
+\item A special request header protects against cross-site requests, and a content security policy limits what scripts may run.
+\item The \textbf{audit log} records sign-ins, decisions and account changes.
+\end{itemize}
+\files{\path{services/dashboard_api/auth.py}, \path{mfa.py}, \path{oidc.py} in the same folder, \path{shared/session.py}}
+
+\section{Keeping the platform alive and honest}
+\subsection{Verification \lvE}
+Agents write down the state they expect, for example ``address X is blocked on machine Y''. The verification service then looks at the \textbf{real machine} and not at the agent's report.
+\begin{itemize}
+\item Checks take place at \textbf{0, 5 and 15 minutes}, and every 5 minutes afterwards.
+\item A firewall block counts only if the rule is present in the \textbf{kernel}.
+\item The answer is yes, no or \textbf{unknown}. An unreachable machine is unknown, never a success.
+\item First time the change is missing: apply it again. Second time: escalate to a person.
+\item The first successful check stops the MTTR clock. An unverified response has no MTTR.
+\end{itemize}
+\begin{careful}
+The isolation check only sees that a host does not answer. It cannot tell an isolated machine from one that is switched off.
+\end{careful}
+
+\subsection{Watchdog, the self-healing part \lvE}
+\begin{enumerate}
+\item Every agent writes a heartbeat to Redis every \textbf{10 seconds}. It disappears by itself after \textbf{30 seconds}.
+\item The watchdog looks every 10 seconds. When a heartbeat is missing it saves the last 100 log lines, with secrets removed.
+\item It restarts the container and waits up to 60 seconds for a new heartbeat.
+\item Tasks that the agent had taken go back to the queue.
+\item If the orchestrator failed, it is restarted, and open incidents continue from their saved state in Redis.
+\item After three failed attempts it stops trying and calls a person.
+\end{enumerate}
+\textbf{Why about 32 seconds for an agent?} About 30 of them are the wait for the heartbeat to expire. A shorter time would be faster but would restart agents that are only busy. The orchestrator is checked directly, which is why it recovered in 2.2 seconds.
+
+\subsection{Database, Docker and backup \lvU}
+\begin{tablesize}
+\begin{longtable}{|L{0.20}|L{0.80}|}
+\hline\headrow\thead{Store}&\thead{Purpose}\\\hline\endhead
+PostgreSQL&The durable record, 22 tables: incidents, actions, approvals, checks, metrics, users, audit log\\\hline
+Redis&Live state: heartbeats, task status, plans, saved workflow state\\\hline
+ChromaDB&Searchable memory of past incidents (Member B)\\*\lastline
+\end{longtable}
+\end{tablesize}
+\fitfig{er}{Core tables. Solid lines are enforced by foreign keys, dashed lines are kept by the application}
+\begin{itemize}
+\item \textbf{Docker Compose} starts 23 long-running services from one file. Before, the parts were spread over three laptops. The language model runs outside Docker, directly on the host, to use the graphics card.
+\item \textbf{Backup:} every day at 02:30 UTC, PostgreSQL and ChromaDB are exported with SHA-256 checksums. A backup counts only after it has been checked. We keep 7 daily, 4 weekly and 6 monthly copies.
+\end{itemize}
+\files{\path{services/watchdog/}, \path{services/verification/verification.py}, \path{services/backup/backup.py}, \path{docker-compose.yml}}
+
+\section{Your dashboard pages \lvU}
+You own the public website, Sign in, Request access and Account security. They are written in \textbf{React}. On the website, say that the moving panel is an \textbf{illustration with sample data}, as its label states. The pages behind the sign-in show only recorded data. Member C explains those.
+
+\section{Evaluation \lvE}
+\subsection{The two tools}
+\begin{tablesize}
+\begin{longtable}{|L{0.20}|L{0.40}|L{0.40}|}
+\hline\headrow\thead{}&\thead{Replay benchmark (done)}&\thead{Laboratory evaluation (not done)}\\\hline\endhead
+How&Prepared alerts enter the first Kafka topic&Atomic Red Team attacks the victim machines\\\hline
+Tests&Everything from the pipeline to verification&The same, plus Wazuh and the real machines\\\hline
+Cannot show&Whether Wazuh notices the attack, or MTTD from the attack&Nothing essential; this is the final proof\\*\lastline
+\end{longtable}
+\end{tablesize}
+Both run in two conditions: \textbf{A}, the full system, and \textbf{B}, a baseline with fixed rules, no language model and no approval.
+
+\subsection{Results you must be able to defend}
+\begin{tablesize}
+\begin{longtable}{|L{0.33}|C{0.13}|C{0.13}|L{0.41}|}
+\hline\headrow\thead{Measure}&\thead{Before}&\thead{Now}&\thead{Comment}\\\hline\endhead
+Recall, older test alerts&0.67&0.83&12 alerts; 8 found, then 10\\\hline
+Detection, laboratory alerts&&36 of 36&And 0 of 18 harmless alerts raised, in two runs\\\hline
+Mean time until the plan is ready&245 s&50 s&Severe incidents wait for the graphics card, up to 117 s\\\hline
+Verified MTTR, full system&&10.1 s&6 incidents, all firewall blocks on the simulated Linux machine\\\hline
+Verified MTTR, baseline&&3.4 s&4 incidents; faster because it does not investigate\\*\lastline
+\end{longtable}
+\end{tablesize}
+\fitfig{mttr}{Every verified response at severity 8 or below. The scale is logarithmic}
+\textbf{The three long bars} (394, 754 and 1,259 s) come from 21 December, when the model was overloaded or the orchestrator was restarting. Mention them before you are asked.
+
+\textbf{Dashboard averages differ from the report.} The Metrics page covers all incidents, including the baseline and old invalid runs. It shows a mean time to respond of 1 min 56 s. The report's 10.1 s covers only the benchmark. The false positive rate of 0\% means that no analyst has given feedback, not that we are perfect.
+
+\section{Your report chapters}
+\begin{tablesize}
+\begin{longtable}{|L{0.20}|L{0.52}|L{0.28}|}
+\hline\headrow\thead{Chapter}&\thead{What to know}&\thead{Level}\\\hline\endhead
+Data collection&Real data: 1,150 alerts in 14 days (544 Linux, 388 Windows, 218 server). Synthetic data: 12 older alerts, 12 malicious and 6 harmless laboratory alerts. 125 incidents, 11 of them real. Memory started with 25 synthetic incidents&\lvE{} real versus synthetic\\\hline
+Experiments&Nine experiments, E1 to E9, their environment, results, limitations and future work&\lvE{} all of it\\\hline
+Gantt chart&Teal is the plan, amber is recorded work. Components are in place. The evaluation is late and must finish before testing in April and May 2027&\lvU\\*\lastline
+\end{longtable}
+\end{tablesize}
+\fitfig{gantt}{Plan from the proposal and recorded activity}
+
+\section{Presenting your part}
+\subsection{What to show}
+\begin{enumerate}
+\item \textbf{Live alerts} on the Incidents page: real Wazuh events arriving.
+\item \textbf{One verified incident}: open the timeline and point to the three checks.
+\item \textbf{Self-healing, live.} Open Self-Healing \& System, then stop one agent. After about 30 seconds it returns by itself:
+\end{enumerate}
+\begin{center}\code{docker kill protego-triage}\end{center}
+Rehearse this on the presentation machine the day before, and check first that no incident is being handled. Keep a screen recording ready in case the network fails.
+
+\subsection{Speaking script}
+About four minutes. Use your own words and shorten it to your slot.
+
+\script{1. Opening}{30 s}{``I am responsible for detecting attacks and protecting the platform. An automatic response is only as good as the alert behind it, so I will show how a raw alert becomes an incident we can trust.''}
+\script{2. Pipeline and detection}{75 s}{``Wazuh raises an alert. Our poller reads it within about two seconds. Four services connected by Kafka clean it, bring it to one format, add context and decide whether it is an incident. The detection engine first uses the Wazuh rule, then keywords, and for unexplained network traffic an Isolation Forest. The result is a MITRE technique and a severity from one to ten. In our benchmark this took 0.39 seconds on average, against a target of 15.''}
+\script{3. Protection}{40 s}{``Because this platform can change firewalls and accounts, access matters. We have three roles, two-step verification, single sign-on, HTTPS and an audit log.''}
+\script{4. Self-healing}{50 s}{``I am now stopping an agent on purpose. Its heartbeat expires, the watchdog notices, restarts it and returns its work to the queue. In our tests this took about 32 seconds. The target is 60.''}
+\script{5. Results and limits}{45 s}{``We do not trust an agent that says `done'. We check the machine itself three times. The verified response took 10.1 seconds on average. These numbers come from replayed alerts on a simulated Linux machine. The live attack campaign is our next step.''}
+\script{6. Hand over}{10 s}{``The incident is now detected and scored. Member B explains how the system decides what to do.''}
+
+\section{Questions the panel may ask you}
+\qa{Precision and recall are 1.00. Is that not too good to be true?}{It is a limited test, and we say so. The alerts use rule numbers our engine knows, and there were only six kinds of harmless alert. It proves that mapping and filtering work as designed. Real accuracy needs the live campaign.}
+\qa{Wazuh already detects attacks. What does your detection add?}{Wazuh reports single events. We turn them into incidents: a technique, a severity that includes context, grouping of repeats, and correlation of stages from one source. We do depend on Wazuh. What it misses, we miss, except for unusual network events that it reports without a matching technique.}
+\qa{Why Isolation Forest and not a neural network?}{It needs no labelled attacks, trains in seconds, runs on the processor and leaves the graphics card to the language model.}
+\qa{Has the model ever found an attack?}{No stored incident was raised by it. It works technically, but its benefit is not shown yet.}
+\qa{Does Kafka make sense for such a small system?}{For the volume alone, no. We use it because it separates the services, holds events while one restarts, and lets several services read the same events.}
+\qa{What happens if Kafka itself fails?}{Docker restarts it, and after a plain restart the waiting events are still there. If the container has to be created again, waiting events are lost, because we keep no separate volume for Kafka. Stored incidents are safe in PostgreSQL. A single host has no spare, and high availability is outside our scope.}
+\qa{Who watches the watchdog?}{Docker restarts it if it stops. If it hangs without stopping, nothing in the platform repairs it. An outside monitor would be the next step.}
+\qa{Is it dangerous that the watchdog controls Docker?}{Yes, that is a powerful right. It needs it to restart containers. We limit the risk by giving it no public port and by recording every restart. A restricted Docker proxy would be better for production.}
+\qa{Why did the MTTR target fail in some cases?}{Two of 14 responses took more than 8 minutes, during overload and restarts on 21 December. The target is met in normal operation, not during an outage.}
+\qa{Why is your system slower than simple rules?}{It waits for triage and investigation. That costs about seven seconds and prevents careless actions, such as acting at severity 9--10 without approval.}
+\qa{Why have you not run the live attacks?}{The laboratory machines were not reliably reachable, their clocks differed (about 17 minutes on 10 December), and some credentials are missing. The tool is ready. We need stable connections and synchronised clocks first, or MTTD would be wrong.}
+
+\section{Working with the others}
+\begin{tablesize}
+\begin{longtable}{|L{0.19}|L{0.44}|L{0.37}|}
+\hline\headrow\thead{Between}&\thead{What passes}&\thead{Pass this question on when\ldots}\\\hline\endhead
+You $\rightarrow$ B&The incident on the topic \code{incidents}, with severity and technique&it is about choosing the response, the language model or approval\\\hline
+You $\rightarrow$ C&Searchable events for the 24-hour timeline&it is about threat intelligence or the timeline\\\hline
+C $\rightarrow$ you&The expected state of each change, which you verify&it is about \emph{making} the change\\*\lastline
+\end{longtable}
+\end{tablesize}
+To pass a question on, answer in one sentence and then say: ``Member B built this and can give you the details.'' Never answer with only ``that is not my part''.
+
+\needspace{.62\textheight}
+\section{One-page summary}
+\begin{tablesize}
+\begin{longtable}{|L{0.26}|L{0.74}|}
+\hline\headrow\thead{Topic}&\thead{Remember}\\\hline\endhead
+Pipeline&poller $\rightarrow$ normaliser $\rightarrow$ enricher $\rightarrow$ detection; topics raw, normalized, enriched, incidents, failed\\\hline
+Times&Poll 2 s; repeats 60 s; grouping 60 s; correlation 15 min\\\hline
+Technique&Rule number, keyword (level 7+), file path, then Isolation Forest\\\hline
+Severity&$R+A+P+K+N-F$, kept between 1 and 10\\\hline
+Isolation Forest&100 trees, 14 features, 5,000 synthetic rows, threshold 0.35, no incident yet\\\hline
+Watchdog&Heartbeat 10 s, expires 30 s, three attempts, recovery 31--33 s\\\hline
+Verification&0, 5, 15 min; yes, no or unknown; apply again once, then escalate\\\hline
+Sign-in&scrypt, TOTP, 8 failures/min, session 60 min idle and 12 h at most\\\hline
+Results&0.39 s pipeline; 36/36 found; MTTR 10.1 s (n = 6); baseline 3.4 s (n = 4)\\\hline
+Not proven&Live attacks, MTTD, Windows, anomaly model\\*\lastline
+\end{longtable}
+\end{tablesize}
+\textbf{Before the panel, I can:}
+\begin{itemize}
+\chk{give the one-minute project summary without notes;}
+\chk{draw the pipeline and name what each service does;}
+\chk{calculate a severity for a new example;}
+\chk{explain the Isolation Forest to someone outside computing;}
+\chk{describe a sign-in, a restart and a verification step by step;}
+\chk{say what each result does \emph{not} show;}
+\chk{run the self-healing demonstration, and I have a recording as a spare.}
+\end{itemize}
+\end{document}

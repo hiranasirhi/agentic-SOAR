@@ -1,0 +1,13 @@
+\begin{tikzpicture}[x=1cm,y=0.84cm]
+\tikzset{uc/.style={svc,ellipse,align=center,minimum width=4.5cm,minimum height=1.05cm,inner sep=1pt,font=\dfont},ac/.style={ext,comp,minimum height=8.5mm,minimum width=2.6cm,font=\dfont}}
+\foreach \i/\n/\t in {0/u1/{UC-01 Detect an incident},1/u2/{UC-02 Plan the response},2/u3/{UC-03 Investigate\\the incident},3/u4/{UC-04 Respond\\automatically},4/u6/{UC-06 Verify a response},5/u8/{UC-08 Learn from a\\closed incident},6/u7/{UC-07 Recover a\\failed component}}
+ \node[uc] (\n) at (7.8,-1.5*\i) {\t};
+\begin{scope}[on background layer]\node[band,fit=(u1)(u7),inner sep=9pt] (sys) {};\end{scope}
+\node[ztitle,anchor=south] at (sys.north) {PROTEGO services};
+\node[ac] (w) at (1.4,0) {\faSatelliteDish\enspace Wazuh}; \node[ac] (o) at (1.4,-1.5) {Orchestrator}; \node[ac] (i) at (1.4,-3.0) {Investigation\\agent};
+\node[ac] (r) at (1.4,-4.5) {Response and\\containment agents}; \node[ac] (v) at (1.4,-6.0) {Verification\\service}; \node[ac] (l) at (1.4,-7.5) {Learning agent}; \node[ac] (g) at (1.4,-9.0) {Watchdog};
+\node[ac] (m) at (14.2,-1.5) {Language model}; \node[ac] (t) at (14.2,-3.0) {MISP, VirusTotal}; \node[ac] (h) at (14.2,-5.25) {Linux and\\Windows hosts}; \node[ac] (d) at (14.2,-9.0) {Docker engine};
+\foreach \a/\b in {w/u1,o/u2,i/u3,r/u4,v/u6,l/u8,g/u7} \draw[draw=pLine,line width=0.75pt] (\a)--(\b);
+\foreach \a/\b in {m/u2,t/u3,d/u7} \draw[draw=pLine,line width=0.75pt] (\a)--(\b);
+\draw[draw=pLine,line width=0.75pt] (h.west)--(u4.east); \draw[draw=pLine,line width=0.75pt] (h.west)--(u6.east);
+\end{tikzpicture}

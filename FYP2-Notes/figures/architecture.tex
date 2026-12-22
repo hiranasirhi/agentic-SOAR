@@ -1,0 +1,77 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+% ---- bands (main column) --------------------------------------------
+\newcommand{\bnd}[4]{\draw[band] (0,#1) rectangle (12.35,#2); \fill[#4,rounded corners=3pt] (0,#1) rectangle (0.62,#2);
+  \node[rotate=90,text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont,align=center] at (0.31,{(#1+#2)/2}) {#3};}
+\bnd{0}{-1.75}{SOURCES}{pPlum}
+\bnd{-2.6}{-6.35}{INGESTION AND\\DETECTION}{pTeal}
+\bnd{-7.2}{-11.4}{AGENTIC\\INTELLIGENCE}{pNavy}
+\bnd{-12.25}{-14.0}{ASSURANCE}{pTeal}
+\bnd{-14.55}{-16.3}{DATA AND\\MEMORY}{pAmber}
+\bnd{-17.15}{-18.9}{HUMAN\\INTERACTION}{pGreen}
+% ---- 1 sources --------------------------------------------------------
+\cmp[ext]{lin}{2.2}{-0.88}{2.6}{1.15}{\faLinux}{Linux hosts}{Wazuh agent}
+\cmp[ext]{win}{4.95}{-0.88}{2.5}{1.15}{\faWindows}{Windows}{Wazuh agent}
+\cmp[ext]{sur}{7.6}{-0.88}{2.4}{1.15}{\faNetworkWired}{Suricata}{network IDS}
+\cmp[ext]{waz}{10.75}{-0.88}{2.9}{1.15}{\faSatelliteDish}{Wazuh}{manager, indexer}
+\draw[flow] (sur)--(waz);
+\draw[flow] (lin.north) -- ++(0,0.17) -| (waz.120); \draw[flow,-] (win.north) -- ++(0,0.17);
+% ---- 2 ingestion ------------------------------------------------------
+\cmp{pol}{2.2}{-3.45}{2.6}{1.15}{\faDownload}{Poller}{every 2 s}
+\cmp{nor}{5.05}{-3.45}{2.6}{1.15}{\faFilter}{Normaliser}{schema, duplicates}
+\cmp{enr}{7.9}{-3.45}{2.6}{1.15}{\faTags}{Enricher}{asset, user, place}
+\cmp{det}{10.8}{-3.45}{2.7}{1.15}{\faCrosshairs}{Detection}{ATT\&CK, severity}
+\node[data,rounded corners=3mm,minimum width=11.3cm,minimum height=0.85cm] (kaf) at (6.5,-5.05) {};
+\node[anchor=west] at ($(kaf.west)+(0.2,0)$) {\color{pAmber}\faStream\enspace\textbf{Apache Kafka}};
+\foreach \x/\t in {4.65/raw-alerts,6.68/normalized-events,8.95/enriched-events,10.95/incidents}
+ \node[fill=white,draw=pAmber!60,rounded corners=1.5pt,font=\ttfamily\fontsize{6.5}{7}\selectfont,inner sep=2.2pt] at (\x,-5.05) {\t};
+\foreach \n in {nor,enr,det} \draw[both] (\n.south)--(\n.south|-kaf.north);
+\draw[flow] (pol.south)--(pol.south|-kaf.north);
+\node[font=\dsmall,anchor=west] at (0.85,-5.93) {\textbf{Supporting:} event writer to indexer \,$\cdot$\, dead letter handler (\texttt{failed-events}) \,$\cdot$\, pipeline monitor};
+% ---- 3 intelligence ---------------------------------------------------
+\cmp[brain]{orc}{4.2}{-8.05}{6.6}{1.2}{\faProjectDiagram}{Orchestrator \textmd{(FastAPI, LangGraph)}}{memory search, three planners, enforced safety rules}
+\cmp[brain]{llm}{10.2}{-8.05}{3.9}{1.2}{\faMicrochip}{Qwen2.5 14B}{Ollama on host GPU}
+\draw[both] (orc)-- node[lab,above=1pt,fill=none]{HTTP} (llm);
+\foreach \x/\n/\i/\t in {1.72/tri/\faBalanceScale/Triage,3.63/inv/\faSearch/Investigation,5.54/res/\faBolt/Response,7.45/con/\faIcon{shield-alt}/Containment,9.36/nte/\faBell/Notification,11.27/lea/\faGraduationCap/Learning}
+ \node[svc,comp,minimum width=1.78cm,minimum height=1.15cm,font=\dsmall\bfseries] (\n) at (\x,-10.4) {{\fontsize{11}{12}\selectfont\color{pTeal}\i}\\[2pt]\t};
+\node[subzone,fit=(tri)(lea),inner xsep=2pt,inner ysep=4pt] (ags) {};
+\draw[both] (orc.south)-- node[lab,fill=pFog]{agents request tasks and return results (HTTP)} (orc.south|-ags.north);
+% ---- 4 assurance ------------------------------------------------------
+\cmp{ver}{2.75}{-13.12}{3.7}{1.15}{\faCheckDouble}{Verification}{real state at 0, 5, 15 min}
+\cmp{wat}{6.6}{-13.12}{3.6}{1.15}{\faHeartbeat}{Watchdog}{restarts failed containers}
+\cmp{bak}{10.4}{-13.12}{3.6}{1.15}{\faSave}{Backup}{daily, checked}
+% ---- 5 data -----------------------------------------------------------
+\cmp[data]{red}{2.75}{-15.42}{3.7}{1.15}{\faMemory}{Redis}{live state, heartbeats}
+\cmp[data]{pg}{6.6}{-15.42}{3.6}{1.15}{\faDatabase}{PostgreSQL}{durable record}
+\cmp[data]{chr}{10.4}{-15.42}{3.6}{1.15}{\faBrain}{ChromaDB}{incident memory}
+% ---- 6 human ----------------------------------------------------------
+\cmp[svc]{api}{2.6}{-18.02}{3.4}{1.15}{\faServer}{Dashboard backend}{FastAPI, PDF reports}
+\cmp[svc]{gui}{6.55}{-18.02}{3.4}{1.15}{\faDesktop}{React dashboard}{through Caddy, HTTPS}
+\cmp[human]{ana}{10.5}{-18.02}{3.4}{1.15}{\faUserShield}{SOC analyst}{review, approve, reject}
+\draw[both] (api)--(gui); \draw[both] (gui)--(ana);
+% ---- trunks between bands ---------------------------------------------
+\draw[trunk] (10.75,-1.75)--(10.75,-2.17)-- node[lab]{HTTPS search API} (2.2,-2.17)--(2.2,-2.86);
+\draw[trunk] (4.2,-6.35)-- node[lab]{Kafka topic \texttt{incidents}} (4.2,-7.2);
+\draw[trunkboth] (4.2,-11.4)-- node[lab]{state, results, health} (4.2,-12.25);
+\draw[trunkboth] (6.6,-14.0)--(6.6,-14.55);
+\draw[trunkboth] (2.75,-16.3)-- node[lab]{SQL, live state} (2.75,-17.15);
+% ---- external column --------------------------------------------------
+\draw[band,fill=pPlumL!55,draw=pPlum!50] (12.95,-2.6) rectangle (16.4,-16.3);
+\node[ztitle,text=pPlum,align=center] at (14.7,-3.05) {EXTERNAL SYSTEMS};
+\cmp[ext]{vt}{14.7}{-4.15}{3.1}{1.15}{\faGlobe}{VirusTotal}{address reputation}
+\cmp[ext]{misp}{14.7}{-5.6}{3.1}{1.15}{\faIcon{share-alt}}{MISP}{shared indicators}
+\cmp[ext]{adr}{14.7}{-7.05}{3.1}{1.15}{\faUsers}{Samba AD}{LDAP: look up, disable}
+\cmp[ext]{ufw}{14.7}{-9.0}{3.1}{1.15}{\faTerminal}{Linux target}{SSH: firewall, process}
+\cmp[ext]{wtg}{14.7}{-10.45}{3.1}{1.15}{\faWindows}{Windows target}{SSH: process}
+\cmp[ext]{wapi}{14.7}{-11.9}{3.1}{1.15}{\faPlug}{Wazuh API}{host isolation}
+\cmp[ext]{hive}{14.7}{-13.85}{3.1}{1.15}{\faFolderOpen}{TheHive}{case management}
+\cmp[ext]{slk}{14.7}{-15.3}{3.1}{1.15}{\faSlack}{Slack}{messages}
+\node[lab,fill=none] at (14.7,-3.42) {evidence};
+\node[lab,fill=none] at (14.7,-8.12) {actions};\node[lab,fill=none] at (14.7,-12.97) {communication};
+\foreach \n/\c in {waz/pGreen,ufw/pGreen,llm/pGreen,vt/pAmber,misp/pAmber,adr/pAmber,wtg/pAmber,wapi/pAmber,slk/pAmber,hive/pRed} {\status{\n}{\c}}
+\draw[trunkboth] (12.35,-10.4)--(12.95,-10.4);
+% ---- legend -----------------------------------------------------------
+\begin{scope}[shift={(0.1,-19.45)}]
+\foreach \x/\c/\t in {0/pGreen/{Verified in operation (Linux target: simulated host)},7.1/pAmber/{Full use not yet verified},11.6/pRed/{Never reached}}
+ {\fill[\c] (\x,0) circle (0.105); \node[anchor=west,font=\dsmall] at (\x+0.12,0) {\t};}
+\end{scope}
+\end{tikzpicture}

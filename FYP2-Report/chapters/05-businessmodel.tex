@@ -1,0 +1,52 @@
+\chapter{Business Model}
+\label{ch:business}
+
+\ProjectName{} was developed as an academic project, and no customers, revenue or commercial agreements exist. This chapter describes how the platform could be offered if it were developed further. It identifies the value for a security team, the smallest version that would be useful, the organisations most likely to need it, and ways of reaching them. The proposals here are the group's judgement, not yet tested with customers, and are based on the published market and workforce reports cited in Chapter~\ref{ch:introduction} and on the comparison with existing products. No prices or sales forecasts are given, because there is no evidence to support them. The model assumes that the platform would first complete the laboratory validation described in Section~\ref{sec:future}. Until then it should be presented as a research prototype.
+
+\section{Value Proposition}
+\label{sec:value}
+
+Table~\ref{tab:value} sets each customer problem beside the evidence that exists today.
+
+\begin{tablesize}
+\renewcommand{\arraystretch}{1.08}
+\begin{longtable}{|L{0.32}|L{0.42}|L{0.26}|}
+\caption{Value proposition and the evidence behind it}\label{tab:value}\\
+\hline\headrow \thead{Customer problem} & \thead{What \ProjectName{} offers} & \thead{Present evidence}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Customer problem} & \thead{What \ProjectName{} offers} & \thead{Present evidence}\\\hline\endhead
+Too many alerts for few analysts & Alerts are grouped into incidents, scored and planned automatically & Replayed and live alerts\\\hline
+Automation that cannot be trusted with risky actions & Severe actions wait for a person, who approves an exact action & Holding shown live; full path in tests\\\hline
+Responses that silently fail & Every change is checked on the machine three times & Firewall blocks on a simulated host\\\hline
+Playbooks that never improve & Closed incidents become searchable experience & Storage shown; benefit not measured\\\hline
+Confidential incident data & The planning model runs on the customer's own host & Deployed this way\\\hline
+Security tools that need care themselves & Failed components restart automatically & Measured, one trial each\\\hline
+\end{longtable}
+\end{tablesize}
+
+\section{Minimum Viable Product}
+The minimum viable product is the smallest version that a small security team already using Wazuh could try. It would contain:
+\begin{itemize}
+  \item ingestion of Wazuh alerts, detection and severity scoring;
+  \item triage and investigation with MISP and VirusTotal;
+  \item firewall blocking on Linux with verification;
+  \item human approval, the dashboard, notification by Slack, and the audit log.
+\end{itemize}
+These functions exist in the current system. Before release as a product they would need approval tested through to a verified action, and testing against live attacks. Host isolation, account actions and Windows responses would follow once verified.
+
+\section{Customer Segments}
+\begin{enumerate}
+  \item \textbf{Small and medium-sized organisations} that run open-source security monitoring but cannot staff a full SOC.
+  \item \textbf{Universities and training laboratories}, which can use the platform to teach incident response and to study agentic security.
+  \item \textbf{Organisations with strict data rules}, for example in government or finance, that prefer analysis on their own premises.
+  \item \textbf{Managed security service providers}. This segment would need separation of tenants, which does not exist today.
+\end{enumerate}
+
+\section{Distribution Channels}
+\begin{itemize}
+  \item \textbf{Direct installation.} The platform is delivered as a Docker Compose project with a documented configuration file.
+  \item \textbf{Open-source community.} Publishing the core would allow review and contributions. The licences of all components would have to be checked first.
+  \item \textbf{Academic channel.} Demonstrations, workshops and use in teaching laboratories.
+  \item \textbf{Partners.} Integrators that already install Wazuh could add the platform and offer support.
+\end{itemize}
+Possible income would come from installation, support and training, with the core kept open. This is a proposal for later study.

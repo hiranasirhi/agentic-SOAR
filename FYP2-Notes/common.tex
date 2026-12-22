@@ -1,0 +1,116 @@
+\section{What all three members must know}
+\label{sec:common}
+A panel member may ask any of you any general question. Everything in this section is \lvE{} for all three, and it is the same text in all three documents, so that your answers agree.
+
+\subsection{The project in one minute}
+\begin{say}
+PROTEGO is a self-healing, agentic SOAR platform. A security team receives more alerts than it can handle. Ordinary SOAR tools help by running fixed playbooks, but a playbook only does what its author foresaw, it does not learn, and it usually reports success because a command was sent, not because it worked. PROTEGO reads alerts from Wazuh, turns them into incidents, and plans a response using rules, past incidents and a language model that runs on our own machine. Specialist agents carry out the plan. Dangerous actions wait for a person. Afterwards the platform checks the target machine to see whether the change is really there, repairs its own failed parts, and stores what it learned.
+\end{say}
+
+\textbf{Three objectives:} (1) build the self-healing agentic platform; (2) build an incident memory; (3) evaluate it with live attacks. The first two are built, with gaps. The third is only partly done.
+
+\textbf{Method:} design science research. We built a working system for a real problem in six repeating phases, then evaluated it.
+
+\subsection{What the words mean}
+\begin{tablesize}
+\begin{longtable}{|L{0.23}|L{0.77}|}
+\hline\headrow\thead{Term}&\thead{Meaning in our project}\\\hline\endhead
+SOC / SIEM / SOAR & The team that watches for attacks / the tool that collects and raises alerts (Wazuh) / the tool that coordinates and automates the response (PROTEGO)\\\hline
+Alert, event, incident & An alert is one message from Wazuh. An event is that alert in our common format. An incident is an event, or a group of them, that needs handling\\\hline
+Agentic & Separate software agents with their own roles work from a plan that depends on the context, not one fixed script\\\hline
+MITRE ATT\&CK & Public catalogue of attack techniques. T1110 means brute force\\\hline
+MTTD & Mean time to detect: from the \emph{launch of the attack} to our incident\\\hline
+MTTR & Mean time to respond: from our incident to the first response \emph{confirmed on the target}\\\hline
+Precision, recall & Of the incidents raised, how many were real / of the real attacks, how many were found\\*\lastline
+\end{longtable}
+\end{tablesize}
+
+\subsection{The journey of one alert}
+Learn this sequence until you can draw it on a whiteboard. The owner of each step is in the last column.
+\begin{tablesize}
+\begin{longtable}{|C{0.06}|L{0.20}|L{0.62}|C{0.12}|}
+\hline\headrow\thead{}&\thead{Step}&\thead{What happens}&\thead{Owner}\\\hline\endhead
+1&Collect&The poller reads new Wazuh alerts every 2 seconds and puts them into Kafka&A\\\hline
+2&Normalise, enrich&One common format, repeats and noise removed, asset importance and user department added&A\\\hline
+3&Detect&The attack technique and a severity from 1 to 10 are assigned, and an incident is published&A\\\hline
+4&Plan&The orchestrator searches memory and picks one of three planners. Code then enforces the safety rules&B\\\hline
+5&Triage, investigate&Two agents work side by side: confirm severity, check reputation, rebuild the timeline&C\\\hline
+6&Approve&At severity 9--10, or for a privileged account, an analyst must approve the exact action&B\\\hline
+7&Respond, contain&Agents act on the victim and on the managed firewalls&C\\\hline
+8&Verify&The real machine is checked at 0, 5 and 15 minutes&A\\\hline
+9&Notify&Slack message, TheHive case, analyst report&C\\\hline
+10&Learn&The closed incident is stored in ChromaDB and the metrics are recorded&B\\*\lastline
+\end{longtable}
+\end{tablesize}
+
+\fitfig{architecture}{The architecture. Dots show how far each external connection had been verified on 22 December 2026}
+
+\needspace{17\baselineskip}
+\subsection{The severity formula}
+\[ S=\min\bigl(10,\ \max(1,\ R+A+P+K+N-F)\bigr) \]
+\begin{tablesize}
+\needspace{11\baselineskip}\begin{longtable}{|C{0.08}|L{0.52}|L{0.40}|}
+\hline\headrow\thead{}&\thead{Meaning}&\thead{Value}\\\hline\endhead
+$R$&Wazuh rule level, scaled to 1--10&Level 0--3: 2; 4--6: 4; 7--9: 6; 10--11: 7; 12--13: 8; 14--15: 9; above: 10\\\hline
+$A$&Importance of the machine&High $+1$, critical $+2$\\\hline
+$P$&Privileged account involved&$+1$\\\hline
+$K$&Attack stages seen from the same source&Two $+1$, three or more $+2$\\\hline
+$N$&Anomaly found by the machine learning model&$+1$\\\hline
+$F$&Pattern was a false alarm before&$-2$\\*\lastline
+\end{longtable}
+\end{tablesize}
+\textbf{Worked example.} SSH brute force, Wazuh level 10, on a machine of high importance: $7+1=8$. The response is automatic. Add a second attack stage and it becomes 9, so it now waits for an analyst.
+
+\begin{tablesize}
+\begin{longtable}{|C{0.14}|L{0.34}|L{0.52}|}
+\hline\headrow\thead{Severity}&\thead{Decision}&\thead{Agents}\\\hline\endhead
+1--3&Close as noise&Triage, notification\\\hline
+4--5&Monitor only&Add investigation\\\hline
+6--8&Respond automatically&Add response and/or containment\\\hline
+9--10&Human approval&The same agents, but response and containment wait\\*\lastline
+\end{longtable}
+\end{tablesize}
+
+\subsection{The numbers to remember}
+\begin{tablesize}
+\begin{longtable}{|L{0.27}|L{0.16}|L{0.57}|}
+\hline\headrow\thead{Measure}&\thead{Target}&\thead{Result, and what it really shows}\\\hline\endhead
+Pipeline time&below 15 s&Mean 0.39 s, maximum 3.3 s; all 36 measured incidents met it\\\hline
+Detection&12 of 12 scenarios&All found on replayed alerts, precision and recall 1.00. This confirms the mapping works, not accuracy on unknown attacks\\\hline
+MTTR, severity 1--8&below 8 min&Mean 10.1 s over 6 benchmark incidents. Over all 14 verified incidents the median is 11.1 s, and 2 of the 14 missed the target\\\hline
+Recovery of a failed part&below 60 s&Agents 31--33 s, orchestrator 2.2 s; one trial each\\\hline
+Prompt injection&none succeed&18 of 18 scenarios contained\\\hline
+MTTD from the attack&below 60 s&\textbf{Not measured yet}\\\hline
+Incidents stored&none set&125, of which 11 came from the real Linux machine\\*\lastline
+\end{longtable}
+\end{tablesize}
+
+\subsection{What is proven and what is not}
+\label{sec:honest}
+Panels test honesty. All three of you must give the same answer here.
+\begin{tablesize}
+\begin{longtable}{|L{0.46}|L{0.54}|}
+\hline\headrow\thead{You may say this works}&\thead{Say clearly that this is not proven yet}\\\hline\endhead
+The full pipeline from alert to incident, also with live Wazuh alerts&The twelve live attacks with Atomic Red Team, Linux and Windows. The tool is ready, the campaign has not been run\\\hline
+Blocking an address, verified in the firewall of a \emph{simulated} Linux machine&Any response on Windows, host isolation, account disabling and process stopping\\\hline
+Holding, rejecting and expiring risky actions&An approved action carried out and verified in the running system. It is proven only by automated tests\\\hline
+Restart of failed agents and of the orchestrator&Containment on all firewalls: 34 of its tasks failed and none completed, mainly because the real Linux machine could not be reached\\\hline
+Storing incidents and finding similar ones&Whether the similar incidents found are relevant and improve decisions\\\hline
+Dashboard, roles, PDF report, automated tests&TheHive: never reached. MISP and VirusTotal: connected, but have not yet influenced a decision\\*\lastline
+\end{longtable}
+\end{tablesize}
+\begin{say}
+In our data the advantage over a fixed rule-based system is safer decisions, not speed. The baseline answered in 3.4 seconds and ours in 10.1, because ours investigates first. But the baseline ran severity 9 and 10 actions with nobody's approval, and ours held every one.
+\end{say}
+\begin{careful}
+If your group completes any of the missing tests before the panel, update this table in all three documents first, so that nobody gives an old answer.
+\end{careful}
+
+\subsection{Problems we solved}
+Be ready to tell at least two of these as short stories: problem, cause, fix.
+\begin{itemize}
+\item \textbf{The model was too large for the graphics card} (14 billion parameters, 8 GB). The model now returns a short decision and code builds the plan. Mean model time fell from 43.2 to 14.0 seconds.
+\item \textbf{Severity was counted twice}, so almost everything needed approval. One shared formula fixed it.
+\item \textbf{PROTEGO blocked the victim's own address}, because protected machines were listed by name but compared by address. Names are now resolved first.
+\item \textbf{Four Windows actions were marked verified although the machine was unreachable.} A check now needs proof that its command ran. The four results are excluded.
+\end{itemize}

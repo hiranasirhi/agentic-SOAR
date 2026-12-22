@@ -1,0 +1,15 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+\tikzset{uc/.style={svc,ellipse,align=center,minimum width=4.6cm,minimum height=1.05cm,inner sep=1pt,font=\dfont}}
+\newcommand{\actor}[4]{\person{#3}{(#1,#2)}{\textbf{#4}}}
+\node[uc] (r) at (7.8,0) {UC-10 Review an incident};
+\node[uc] (s) at (7.8,-1.5) {UC-11 Sign in};
+\node[uc] (a) at (7.8,-3.0) {UC-05 Approve or\\reject an action};
+\node[uc] (f) at (7.8,-4.5) {UC-09 Mark a false alarm};
+\node[uc] (m) at (7.8,-6.0) {UC-12 Manage users};
+\begin{scope}[on background layer]\node[band,fit=(r)(m),inner sep=9pt] (sys) {};\end{scope}
+\node[ztitle,anchor=south] at (sys.north) {PROTEGO dashboard};
+\actor{1.2}{-0.6}{v}{Viewer}\actor{1.2}{-3.9}{an}{SOC analyst}\actor{14.4}{-3.6}{ad}{Administrator}
+\foreach \x in {r,s} \draw[draw=pLine,line width=0.75pt] ($(v)+(0.4,0)$)--(\x.west);
+\foreach \x in {r,s,a,f} \draw[draw=pLine,line width=0.75pt] ($(an)+(0.4,0)$)--(\x.west);
+\foreach \x in {r,s,a,f,m} \draw[draw=pLine,line width=0.75pt] ($(ad)+(-0.4,0)$)--(\x.east);
+\end{tikzpicture}

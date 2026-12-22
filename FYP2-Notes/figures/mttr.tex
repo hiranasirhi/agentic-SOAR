@@ -1,0 +1,16 @@
+% Values: metrics.mttr_seconds where mttr_verified, 22 December 2026. The six
+% baseline responses at severity 9 to 10 were not valid or not comparable and are left out.
+\begin{tikzpicture}
+\begin{axis}[/pgf/number format/assume math mode=true,width=15.6cm,height=6.6cm,ymode=log,log ticks with fixed point,ymin=2,ymax=2600,xmin=0.3,xmax=18.7,
+ xtick=\empty,ytick={3,10,30,60,480,1200},yticklabels={3 s,10 s,30 s,1 min,8 min,20 min},ylabel={Verified response time (log scale)},
+ ylabel style={font=\dsmall},tick label style={font=\dsmall},axis line style={draw=pLine!60},ymajorgrids,grid style={pLine!18},tick style={draw=none},
+ ybar,bar width=12pt,bar shift=0pt,log origin=infty,nodes near coords,point meta=rawy,
+ every node near coord/.append style={font=\sffamily\fontsize{6.5}{7}\selectfont,fill=white,inner sep=1pt,outer sep=1.5pt,/pgf/number format/.cd,fixed,fixed zerofill,precision=1,1000 sep={\,}},
+ legend style={at={(0.02,0.96)},anchor=north west,draw=none,fill=white,font=\dsmall,cells={anchor=west}},area legend]
+\draw[pRed,line width=0.9pt,dash pattern=on 4pt off 2pt] (axis cs:0.3,480)--(axis cs:18.7,480);
+\addplot[fill=pTeal,draw=none] coordinates {(1,6.4)(2,7.7)(3,9.4)(4,9.6)(5,9.6)(6,9.8)(7,10.5)(8,11.6)(9,12.0)(10,12.1)(11,13.1)(12,393.7)(13,753.5)(14,1258.6)};
+\addplot[fill=pAmber!75,draw=none] coordinates {(15.4,3.0)(16.3,3.1)(17.2,3.7)(18.1,4.0)};
+\legend{Full system (14 incidents),Rule-based baseline (4 incidents)}
+\node[anchor=south east,text=pRed,font=\dsmall] at (axis cs:18.6,490) {proposal target: 8 minutes};
+\end{axis}
+\end{tikzpicture}

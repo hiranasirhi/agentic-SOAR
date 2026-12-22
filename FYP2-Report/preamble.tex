@@ -1,0 +1,146 @@
+% ---------- Encoding and fonts (Times, as the template requires) ------
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{mathptmx}
+\usepackage[scaled=0.92]{helvet}      % sans serif, used only inside diagrams
+\renewcommand{\ttdefault}{cmtt}
+\usepackage{amssymb}
+\usepackage{microtype}
+
+% ---------- Page layout -----------------------------------------------
+\usepackage[letterpaper,margin=1in,headheight=44.5pt,headsep=11pt,footskip=34pt]{geometry}
+\usepackage{setspace}
+\onehalfspacing
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{8pt plus 1pt minus 1pt}
+\raggedbottom
+\emergencystretch=2.5em
+\clubpenalty=10000
+\widowpenalty=10000
+\usepackage{needspace}
+
+% ---------- Colours ---------------------------------------------------
+\usepackage[table]{xcolor}
+\input{figures/diagramstyle-colours}
+
+% ---------- Tables, lists, captions -----------------------------------
+\usepackage{array,longtable,tabularx,booktabs,multirow,calc}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=2pt,parsep=0pt}
+\usepackage{float}
+\usepackage{placeins}
+% let a large figure share a page with text, or fill a page of its own
+\renewcommand{\topfraction}{0.92}\renewcommand{\bottomfraction}{0.85}\renewcommand{\textfraction}{0.06}\renewcommand{\floatpagefraction}{0.78}
+\setcounter{topnumber}{2}\setcounter{totalnumber}{3}
+\usepackage{graphicx}
+\graphicspath{{figures/img/}{figures/}}
+\usepackage[labelfont={bf,color=pTeal},textfont=normalfont,labelsep=colon,justification=centering,font={small,stretch=1.05},margin=12pt]{caption}
+\captionsetup[figure]{position=bottom,skip=8pt}
+\captionsetup[table]{position=top,skip=6pt}
+\setlength{\intextsep}{14pt plus 3pt minus 2pt}
+\setlength{\LTpre}{8pt}\setlength{\LTpost}{10pt}
+\setlength{\LTcapwidth}{\linewidth}
+\renewcommand{\arraystretch}{1.25}
+\arrayrulecolor{pLine!50}
+% L{fraction}: ragged-right column taking that share of the text width
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{\dimexpr #1\linewidth-2\tabcolsep-1.3\arrayrulewidth\relax}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{\dimexpr #1\linewidth-2\tabcolsep-1.3\arrayrulewidth\relax}}
+\newcommand{\thead}[1]{\textcolor{white}{\textbf{#1}}}
+\newcommand{\headrow}{\rowcolor{pSlate}}
+\newcommand{\grouprow}[2]{\multicolumn{#1}{|l|}{\cellcolor{pMist}\textbf{\textcolor{pTeal}{#2}}}}
+\newenvironment{tablesize}{\begin{singlespace}\small\sloppy}{\end{singlespace}}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,frame=single,framesep=5pt,backgroundcolor=\color{pFog},rulecolor=\color{pLine!45},
+  columns=fullflexible,keepspaces=true,showstringspaces=false,xleftmargin=6pt,xrightmargin=6pt,
+  aboveskip=8pt,belowskip=4pt}
+
+% ---------- Headings (16 pt sections, 14 pt subsections) --------------
+\usepackage{titlesec}
+\titleformat{\chapter}[display]{\centering}{\fontsize{30}{36}\selectfont Chapter \thechapter}{4pt}{\fontsize{24}{30}\selectfont}[{\vspace{-6pt}\centering\color{pAqua}\rule{0.22\linewidth}{1.6pt}}]
+\titleformat{name=\chapter,numberless}{\bfseries\fontsize{16}{20}\selectfont\raggedright}{}{0pt}{}
+\titlespacing*{name=\chapter,numberless}{0pt}{0pt}{8pt}
+\titlespacing*{\chapter}{0pt}{0pt}{8pt}
+\titleformat{\section}{\bfseries\fontsize{16}{20}\selectfont\raggedright}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\bfseries\fontsize{14}{18}\selectfont\raggedright}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\bfseries\fontsize{12}{15}\selectfont\raggedright}{\thesubsubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{16pt plus 2pt}{6pt}
+\titlespacing*{\subsection}{0pt}{12pt plus 2pt}{4pt}
+\titlespacing*{\subsubsection}{0pt}{10pt plus 2pt}{2pt}
+\setcounter{secnumdepth}{3}
+\setcounter{tocdepth}{2}
+% Unnumbered front matter page title
+\newcommand{\fronttitle}[2][18]{\vspace*{6pt}\begin{center}\bfseries\fontsize{#1}{24}\selectfont #2\end{center}\vspace{4pt}}
+
+% ---------- Header and footer -----------------------------------------
+\usepackage{fancyhdr}
+% Template text is kept (project title right, department left, page number right);
+% the PROTEGO mark, the chapter line and the rules are added around it.
+\newcommand{\headlogo}{\raisebox{-9pt}[0pt][0pt]{\includegraphics[height=27pt]{protego-logo}}}
+\newcommand{\protegorule}{\hbox to\headwidth{{\color{pAqua}\vrule width 60pt height 1.6pt depth 0pt}{\color{pLine!55}\leaders\hrule height 0.5pt depth 0pt\hfill}}}
+\newcommand{\protegoheadfoot}[1]{%
+  \fancyhf{}%
+  \fancyhead[L]{\headlogo}%
+  \fancyhead[R]{\footnotesize\setlength{\tabcolsep}{0pt}\renewcommand{\arraystretch}{1.1}\begin{tabular}[b]{r}\textcolor{pSlate}{Project Report: \ProjectTitle}#1\end{tabular}}%
+  \fancyfoot[L]{\footnotesize\textcolor{pSlate}{Department of Cyber Security, Air University, Islamabad, Pakistan}}%
+  \fancyfoot[R]{\textcolor{pTeal}{\vrule width 1.4pt height 8.5pt depth 2pt}\hspace{6pt}\textbf{\thepage}}%
+  \renewcommand{\headrulewidth}{0pt}\renewcommand{\headrule}{\vspace{3pt}\protegorule}%
+  \renewcommand{\footrulewidth}{0pt}\renewcommand{\footrule}{\hbox to\headwidth{\color{pLine!55}\leaders\hrule height 0.5pt depth 0pt\hfill}\vspace{6pt}}}
+\fancypagestyle{front}{\protegoheadfoot{}}
+\fancypagestyle{plain}{\protegoheadfoot{}}                     % chapter-opening pages
+\fancypagestyle{protego}{\protegoheadfoot{\\[1pt]\itshape\textcolor{pTeal}{\leftmark}}}
+\renewcommand{\chaptermark}[1]{\markboth{Chapter \thechapter: #1}{}}
+\renewcommand{\sectionmark}[1]{}
+
+% ---------- Contents lists --------------------------------------------
+\usepackage{tocloft}
+\renewcommand{\cftchapfont}{\bfseries}
+\renewcommand{\cftchappresnum}{Chapter }
+\renewcommand{\cftchapaftersnum}{:}
+\setlength{\cftchapnumwidth}{5.6em}
+\setlength{\cftsecindent}{1.5em}
+\setlength{\cftsecnumwidth}{2.6em}
+\setlength{\cftsubsecindent}{4.1em}
+\setlength{\cftsubsecnumwidth}{3.3em}
+\setlength{\cftbeforechapskip}{6pt}
+\renewcommand{\cftfigpresnum}{Figure }
+\renewcommand{\cftfigaftersnum}{:}
+\setlength{\cftfignumwidth}{5.2em}
+\setlength{\cftfigindent}{0pt}
+\renewcommand{\cfttabpresnum}{Table }
+\renewcommand{\cfttabaftersnum}{:}
+\setlength{\cfttabnumwidth}{5.2em}
+\setlength{\cfttabindent}{0pt}
+
+% ---------- Diagrams --------------------------------------------------
+\usepackage{fontawesome5}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,shapes.misc,shapes.multipart,shapes.symbols,fit,calc,backgrounds,decorations.pathreplacing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\input{figures/diagramstyle}
+
+% ---------- Report macros ---------------------------------------------
+% \tbp{what}: a marked gap that a student must fill in
+\newcommand{\tbp}[1]{\textcolor{pRed}{[Information to be provided\if\relax\detokenize{#1}\relax\else: #1\fi]}}
+\newcommand{\boxempty}{$\square$}
+\newcommand{\boxtick}{$\boxtimes$}
+% Implementation status labels, used consistently everywhere
+\newcommand{\stV}{Completed and verified}
+\newcommand{\stP}{Implemented, verification pending}
+\newcommand{\stH}{Partially implemented}
+\newcommand{\stN}{Not implemented}
+\newcommand{\stU}{Cannot be determined from available evidence}
+\newcommand{\code}[1]{\texttt{\small #1}}
+% Framed screenshot: \shot[width]{file in figures/screenshots}
+\newcommand{\shot}[2][\linewidth]{{\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.5pt}\fcolorbox{pLine!60}{white}{\includegraphics[width=\dimexpr#1-1pt\relax]{screenshots/#2}}}}
+% Screenshot placeholder: \shotplaceholder{height}{what to capture}
+\newcommand{\shotplaceholder}[2]{\fbox{\begin{minipage}[c][#1][c]{0.92\linewidth}\centering
+  \textcolor{pRed}{\textbf{[Screenshot to be provided]}}\\[6pt]\small #2\end{minipage}}}
+
+% ---------- Links and PDF bookmarks (loaded last) ---------------------
+\usepackage[hyphens]{url}
+\usepackage{cite}
+\usepackage[hidelinks,bookmarksnumbered,bookmarksopen,bookmarksopenlevel=1,pdfusetitle=false]{hyperref}
+\hypersetup{pdftitle={\ProjectName: \ProjectTitle},pdfsubject={Final Year Project II report},pdfcreator={LaTeX}}
+\usepackage{bookmark}
+\urlstyle{same}

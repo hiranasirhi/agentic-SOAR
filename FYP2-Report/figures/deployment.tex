@@ -1,0 +1,42 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+% host
+\draw[zone] (0,0) rectangle (11.0,-13.2);
+\node[ztitle,anchor=north west] at (0.12,-0.08) {\faWindows\enspace WINDOWS HOST};
+\cmp[human]{br}{8.25}{-1.25}{4.6}{1.05}{\faChrome}{Analyst's browser}{React application}
+% docker
+\draw[subzone,draw=pTeal,fill=pMist!35] (0.25,-2.35) rectangle (10.75,-10.95);
+\node[ztitle,anchor=north west] at (0.35,-2.42) {\faDocker\enspace DOCKER COMPOSE NETWORK};
+\cmp{px}{8.25}{-3.55}{4.6}{1.05}{\faLock}{Caddy proxy}{TLS, ports 80 and 443}
+\cmp{db}{2.65}{-3.55}{4.4}{1.05}{\faServer}{Dashboard backend}{FastAPI, port 8001}
+\draw[flow] (br)-- node[lab]{HTTPS} (px); \draw[flow] (px)--(db);
+\newcommand{\grpb}[7]{\node[#1,comp,minimum width=#4cm,minimum height=1.55cm] (#2) at (#3) {}; \node[anchor=north west,inner sep=4pt] at (#2.north west) {{\color{pTeal}#5}\enspace\textbf{#6}}; \node[anchor=north west,inner sep=4pt,font=\dsmall,align=left,text width=\dimexpr#4cm-0.25cm\relax] at ($(#2.north west)+(0,-0.45)$) {#7};}
+\grpb{svc}{pi}{2.95,-5.4}{5.0}{\faStream}{Pipeline \textmd{(7)}}{poller, normaliser, enricher, detection, event writer, dead letters, monitor}
+\grpb{svc}{ag}{8.1,-5.4}{4.9}{\faRobot}{Agents \textmd{(6)}}{triage, investigation, response, containment, notification, learning}
+\grpb{brain}{or}{2.95,-7.35}{5.0}{\faProjectDiagram}{Orchestrator \textmd{(1)}}{port 8000; ChromaDB embedded, on its own volume}
+\grpb{data}{st}{8.1,-7.35}{4.9}{\faDatabase}{Messaging and stores \textmd{(4)}}{ZooKeeper, Kafka, Redis, PostgreSQL}
+\grpb{svc}{as}{2.95,-9.3}{5.0}{\faHeartbeat}{Assurance \textmd{(3)}}{watchdog (Docker socket), verification, backup}
+\grpb{plainb}{op}{8.1,-9.3}{4.9}{\faPuzzlePiece}{Optional profiles}{Keycloak (sign-on), simulated Linux victim, evaluation tools}
+\node[font=\dsmall,anchor=north west] at (0.35,-10.35) {23 services in the default profile. Published ports are bound to the local machine by default.};
+\cmp[brain]{ol}{3.7}{-12.2}{6.4}{1.1}{\faMicrochip}{Ollama with Qwen2.5 14B}{runs outside Docker, on the host GPU (8 GB)}
+\cmp[plainb]{ts}{8.95}{-12.2}{3.4}{1.1}{\faNetworkWired}{Tailscale}{private network client}
+\draw[trunkboth] (3.7,-10.95)-- node[lab]{HTTP, port 11434} (3.7,-11.65);
+\draw[trunkboth] (8.95,-10.95)--(8.95,-11.65);
+% private network
+\draw[zone,draw=pPlum,fill=pPlumL!35] (12.3,0) rectangle (16.45,-8.85);
+\node[ztitle,text=pPlum,anchor=north,align=center] at (14.37,-0.08) {\faIcon{shield-alt}\enspace PRIVATE NETWORK\\[-1pt]{\dsmall\mdseries\color{pLine}separate machines, Tailscale}};
+\cmp[ext]{v1}{14.37}{-1.75}{3.7}{1.25}{\faSatelliteDish}{Wazuh server}{manager and indexer}
+\cmp[ext]{v2}{14.37}{-3.3}{3.7}{1.25}{\faIcon{share-alt}}{MISP, Samba AD}{one machine}
+\cmp[ext]{v3}{14.37}{-4.85}{3.7}{1.25}{\faLinux}{Linux victim}{Wazuh agent, SSH}
+\cmp[ext]{v4}{14.37}{-6.4}{3.7}{1.25}{\faWindows}{Windows victim}{Wazuh agent}
+\cmp[ext]{v5}{14.37}{-7.95}{3.7}{1.25}{\faFolderOpen}{TheHive}{case management}
+\foreach \n/\c in {v1/pGreen,v2/pGreen,v3/pGreen,v4/pAmber,v5/pRed} {\status{\n}{\c}}
+\draw[trunkboth] (ts.east) -- (11.7,-12.2) |- (12.3,-4.85);
+\node[lab,rotate=90] at (11.7,-8.6) {encrypted tunnel};
+% internet
+\node[cloud,cloud puffs=13,cloud ignores aspect,ext,minimum width=4.0cm,minimum height=2.5cm] (cl) at (14.4,-11.3) {};
+\node[align=center] at (14.4,-11.25) {{\color{pTeal}\faGlobe}\enspace\textbf{Internet services}\\{\dsmall VirusTotal, Slack (HTTPS)}};
+\draw[flow] (11.0,-11.3)--(cl.west);
+% legend
+\foreach \x/\c/\t in {0.1/pGreen/{Connection confirmed on 22 December 2026},6.9/pAmber/{Sends alerts; remote access not reached},13.1/pRed/{Never reached}}
+ {\fill[\c] (\x+0.1,-13.65) circle (0.105); \node[anchor=west,font=\dsmall] at (\x+0.22,-13.65) {\t};}
+\end{tikzpicture}

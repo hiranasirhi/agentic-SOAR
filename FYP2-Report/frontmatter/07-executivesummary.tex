@@ -1,0 +1,12 @@
+\clearpage
+\begin{singlespace}
+\fronttitle[16]{Executive Summary}
+\setlength{\parskip}{7pt}
+Security operations centres receive more alerts than their analysts can examine. Conventional Security Orchestration, Automation and Response (SOAR) products help by running playbooks, but the playbooks are fixed, rarely learn from past incidents, and usually assume that a response worked because a command returned without error.
+
+PROTEGO is a self-healing, agentic SOAR platform that addresses these three gaps. Security alerts from Wazuh pass through a streaming pipeline that normalises, enriches and correlates them into incidents mapped to MITRE ATT\&CK. An orchestrator then plans the response, using a fixed policy for well-understood patterns and a locally hosted large language model for the rest. Six specialist agents carry out triage, investigation, response, containment, notification and learning. Actions of high severity wait for an analyst, and every change made to a machine is checked against the real state of that machine. A watchdog restarts failed components, and closed incidents are stored in a vector memory that informs later decisions.
+
+The platform is implemented as a containerised system on a single host with a web dashboard. On replayed synthetic alerts covering twelve attack scenarios on Linux and Windows, all scenarios were detected with no false alarm among a small benign set. In the two main benchmark runs, automatic firewall blocks on a simulated Linux victim were verified in 10.1 seconds on average over six incidents. In a controlled test each of seven components recovered from failure in under 33 seconds. Eleven incidents from a real Linux laboratory machine were also detected and planned.
+
+Important work remains. The planned attack campaign on real Linux and Windows victims has not been run, so detection time from the start of an attack is unmeasured. Windows responses, host isolation and account disabling are not verified, blocking an attacker on every managed firewall at once has not yet succeeded, and no action approved by an analyst has yet been executed successfully on the running system. A rule-based baseline was faster than the agentic planner on simple cases; the benefit shown so far is safer decision making, not speed.
+\end{singlespace}

@@ -1,0 +1,368 @@
+\chapter{Experiments and Results}
+\label{ch:experiments}
+
+This chapter reports what was tested, what was measured, and what the results do and do not show. The experiments were run between 2 and 22 December 2026 on the deployed system. Most quantitative results come from the replay benchmark, in which synthetic alerts pass through the real services. The full laboratory campaign with Atomic Red Team on Linux and Windows victims, planned in the proposal, has not been completed. For this reason, results from replayed alerts, from a simulated Linux victim and from the real laboratory are always reported separately. Failed runs and defects found during testing are included. A result is called \emph{verified} only when the verification service confirmed the change on the target machine, not when an agent reported success. The chapter ends with the status of every proposal objective, the limitations and the remaining work.
+
+\section{Experiment Performed}
+\label{sec:experiments}
+
+Nine experiments were carried out. Table~\ref{tab:experiments} gives the procedure and the environment of each.
+
+\begin{tablesize}
+\begin{longtable}{|C{0.07}|L{0.26}|L{0.45}|L{0.22}|}
+\caption{Experiments performed}\label{tab:experiments}\\
+\hline\headrow \thead{No.} & \thead{Experiment} & \thead{Procedure} & \thead{Environment}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{No.} & \thead{Experiment} & \thead{Procedure} & \thead{Environment}\\\hline\endhead
+E1 & Replay benchmark, before and after optimisation & 12 legacy alerts through the original and the improved system & Victims unreachable\\\hline
+E2 & Replay benchmark, full system (condition A) & 12 malicious and 6 benign lab alerts, three repetitions in two runs & Simulated Linux victim; Windows unreachable\\\hline
+E3 & Replay benchmark, baseline (condition B) & Same alerts, two repetitions, rule-based dispatcher & As E2\\\hline
+E4 & Model planning time & Isolated calls to Qwen2.5 14B, old and new prompt design & Host GPU\\\hline
+E5 & Self-healing & Each of seven containers killed once; recovery measured by the watchdog & Deployed system\\\hline
+E6 & Prompt injection & 18 attack scenarios against a simulated compromised model, and against the real model & Deployed code, no real actions\\\hline
+E7 & Real laboratory incidents & Alerts from the real Linux agent, some from Atomic Red Team tests, on 3 and 10 December & Real Wazuh and Linux machine\\\hline
+E8 & Automated tests & Backend, frontend and security test suites & Test environment\\\hline
+E9 & Integration checks & Connection to each external system on 22 December & Private network\\\hline
+\end{longtable}
+\end{tablesize}
+
+The simulated Linux victim is an Ubuntu 24.04 container with a real SSH server, user accounts and UFW firewall. Actions on it are real, but it has no Wazuh agent and the attacks against it are replayed. It does not replace a laboratory victim.
+
+\textbf{Not performed.} The twelve-scenario Atomic Red Team campaign in both conditions was not run: its results table in the database is empty. The evaluation harness for it exists in the repository.
+
+\section{Results Achieved So Far}
+\label{sec:results}
+
+\subsection{Detection}
+
+Table~\ref{tab:detection} compares the incidents raised with the known classification of each replayed alert.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.28}|C{0.14}|C{0.10}|C{0.08}|C{0.08}|C{0.08}|C{0.12}|C{0.12}|}
+\caption{Detection results on replayed alerts}\label{tab:detection}\\
+\hline\headrow \thead{Run} & \thead{Malicious} & \thead{Benign} & \thead{TP} & \thead{FN} & \thead{FP} & \thead{Precision} & \thead{Recall}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Run} & \thead{Malicious} & \thead{Benign} & \thead{TP} & \thead{FN} & \thead{FP} & \thead{Precision} & \thead{Recall}\\\hline\endhead
+E1 before, legacy alerts & 12 & 0 & 8 & 4 & 0 & n/a & 0.67\\\hline
+E1 after, legacy alerts & 12 & 0 & 10 & 2 & 0 & n/a & 0.83\\\hline
+E2 full system, main run & 24 & 12 & 24 & 0 & 0 & 1.00 & 1.00\\\hline
+E2 full system, final run & 12 & 6 & 12 & 0 & 0 & 1.00 & 1.00\\\hline
+E3 baseline & 24 & 12 & 24 & 0 & 0 & 1.00 & 1.00\\\hline
+\end{longtable}
+\end{tablesize}
+
+On the lab fixtures every scenario was detected with the correct technique and no benign alert became an incident (Table~\ref{tab:detection}). Precision is not given for the legacy set, because it has no benign alerts. The lab fixtures use rule numbers that the detection engine knows, so this result confirms that the mapping and filtering work as designed. It is not an estimate of accuracy on unseen attacks. Conditions A and B share the same detection engine, so their equal scores are expected.
+
+\subsection{Latency and response time}
+
+Table~\ref{tab:latency} gives the time needed by the pipeline, by planning and by the first verified response.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.40}|C{0.08}|C{0.13}|C{0.13}|C{0.13}|C{0.13}|}
+\caption{Latency in the replay benchmark}\label{tab:latency}\\
+\hline\headrow \thead{Measure (seconds)} & \thead{n} & \thead{Mean} & \thead{Median} & \thead{90th pct.} & \thead{Max.}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Measure (seconds)} & \thead{n} & \thead{Mean} & \thead{Median} & \thead{90th pct.} & \thead{Max.}\\\hline\endhead
+Pipeline, main run & 24 & 0.39 & 0.02 & 1.29 & 3.30\\\hline
+Pipeline, final run & 12 & 0.38 & 0.02 & 1.06 & 3.18\\\hline
+Plan ready, before optimisation & 8 & 245.17 & 243.69 & 374.50 & 414.09\\\hline
+Plan ready, final run & 12 & 50.36 & 48.86 & 103.04 & 116.95\\\hline
+Verified MTTR, main run & 4 & 9.80 & 9.70 & 11.41 & 12.11\\\hline
+Verified MTTR, final run & 2 & 10.81 & 10.81 & 11.76 & 11.99\\\hline
+Verified MTTR, baseline, severity 1--8 & 4 & 3.44 & 3.41 & 3.88 & 3.96\\\hline
+\end{longtable}
+\end{tablesize}
+
+Three points follow from Table~\ref{tab:latency}.
+
+\begin{itemize}
+  \item \textbf{The pipeline target of 15 seconds was met} in all 36 measured incidents. The largest value, 3.3 seconds, was caused by a time-out while Active Directory was unreachable.
+  \item \textbf{The MTTR target of 8 minutes was met in the two main runs}, with a combined mean of 10.1 seconds over six incidents. All six are firewall blocks on the simulated Linux victim. No Windows response, host isolation, account action or process stop was verified.
+  \item \textbf{The baseline was faster}, at 3.4 seconds. The full system waits for triage and investigation before it acts. The expectation that the agentic system would respond more quickly is therefore not supported by this data.
+\end{itemize}
+
+\textbf{All recorded incidents.} The benchmark runs above are not the whole record. The database holds 14 verified incidents of severity 8 or below that were handled by the full system. Eleven were verified within 14 seconds. The other three took 394, 754 and 1,259 seconds, and two of these exceed the 8-minute target. They occurred on 21 December while the model was overloaded or the orchestrator was being restarted. The median of all 14 is 11.1 seconds and the mean is 179.8 seconds. The target is therefore met under normal operation but not during overload or an outage. In the 394- and 1,259-second cases the blocked address was the victim's own, which is the defect described in Section~\ref{sec:challenges}.
+
+Figure~\ref{fig:mttr} shows every verified response at severity 8 or below, for both conditions. The scale is logarithmic. Eleven of the fourteen bars of the full system lie close together near 10 seconds; the three long ones belong to the overload and restarts of 21 December.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/mttr}
+\caption[Verified response time of each incident]{Verified response time of each incident at severity 8 or below, in seconds. All targets are the simulated Linux victim}
+\label{fig:mttr}
+\end{figure}
+
+\textbf{Example of a verified response.} Figure~\ref{fig:timeline} is the record of one benchmark incident, an SSH brute force alert of severity 8. The validated policy planned it, the response agent blocked the source address, and the verification service found the rule in the kernel of the victim at 0, 5 and 15 minutes. Its response time was 12 seconds. The record also shows a failure: the containment agent could not confirm the block on every managed firewall. This is discussed below.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.84\linewidth]{incident-timeline}
+\caption[Timeline and verification checks of one incident]{Timeline and verification checks of a replayed SSH brute force incident on the simulated Linux victim}
+\label{fig:timeline}
+\end{figure}
+
+\textbf{Averages shown on the dashboard.} The Metrics page (Figure~\ref{fig:metrics}) shows larger averages than the tables of this chapter, because it covers all incidents and not only the benchmark runs. Its values must be read as follows.
+\begin{itemize}
+  \item \emph{Mean time to detect, 1 minute 39 seconds.} This is the time from the Wazuh alert to the incident, not from the attack. The mean of the 125 incidents is raised by the 17-minute difference recorded on 10 December (Section~\ref{sec:reallab}). The median is 12.1 seconds.
+  \item \emph{Mean time to respond, 1 minute 56 seconds.} This is the mean of 24 responses: the 14 discussed above and 10 of the baseline, including the four Windows actions that were later found to be invalid (Section~\ref{sec:challenges}).
+  \item \emph{False positive rate, 0\%.} No analyst has marked an incident as a false alarm. The value shows missing feedback and not proven accuracy.
+\end{itemize}
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.96\linewidth]{performance-metrics}
+\caption[Metrics page of the dashboard]{Metrics page of the dashboard, 22 December 2026. The text explains why its averages differ from Table~\ref{tab:latency}}
+\label{fig:metrics}
+\end{figure}
+
+\subsection{Planning with the language model}
+Returning a compact decision in place of a complete task plan reduced the mean model time from 43.2 seconds (4 calls) to 14.0 seconds (12 calls), with no rule violations in the 12 calls. Plans of the validated policy take 0.1 to 0.3 seconds. When many high-severity incidents arrive together they wait for the single graphics card, which explains the maximum of 117 seconds in the final run.
+
+\needspace{2.8in}
+\subsection{Agentic system compared with the baseline}
+
+Table~\ref{tab:compare} compares how the two conditions handled the same alerts.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.32}|L{0.34}|L{0.34}|}
+\caption{Full system and baseline on the same alerts}\label{tab:compare}\\
+\hline\headrow \thead{Aspect} & \thead{A: full system} & \thead{B: baseline}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Aspect} & \thead{A: full system} & \thead{B: baseline}\\\hline\endhead
+Verified MTTR, severity 1--8 & Mean 10.1 s, n = 6 & Mean 3.4 s, n = 4\\\hline
+Severity 9--10 & Held for approval in every case & Executed at once, without approval\\\hline
+Alert in which the victim appears as the source & Refused to block the victim (after a correction) & Requested isolation; skipped only because an identifier was missing\\\hline
+Use of context & Threat intelligence, history and memory consulted & None\\\hline
+\end{longtable}
+\end{tablesize}
+
+The advantage demonstrated so far lies in safer decisions, not in speed or detection accuracy.
+
+\FloatBarrier
+\subsection{Work completed by each agent}
+\label{sec:agentwork}
+Figure~\ref{fig:outcomes} summarises the tasks recorded for each agent, and Figure~\ref{fig:agenthealth} shows the dashboard page from which the values were read. All agents were online, with a heartbeat less than ten seconds old.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/outcomes}
+\caption{Outcome of the tasks given to each agent in December 2026}
+\label{fig:outcomes}
+\end{figure}
+
+Triage, investigation and learning completed every task. Response completed 37 tasks and failed in 10, and 83 were not run because approval was missing or a safety rule applied.
+
+\textbf{Containment has not yet succeeded.} None of its tasks completed: 34 failed and 90 were not run. In 31 of the 34 failures the agent reported that the firewall rule was missing on one or more machines after it had been applied again. The task succeeds only if every managed firewall confirms the block, and in these runs at least one did not. Two more failed because approval timed out, and one for another reason. The verified blocks in this chapter were made on the attacked machine itself. Blocking an attacker across the whole network is therefore not demonstrated.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.8\linewidth]{agent-monitoring}
+\caption[Agent Health page of the dashboard]{Agent Health page: heartbeat, present work and results of the six agents, 22 December 2026}
+\label{fig:agenthealth}
+\end{figure}
+
+\FloatBarrier
+\subsection{Self-healing}
+
+Each component was stopped once by force, and the watchdog measured the time until it worked again.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.28}|C{0.22}|L{0.28}|C{0.22}|}
+\caption{Recovery after a container was killed (one trial each)}\label{tab:healing}\\
+\hline\headrow \thead{Component} & \thead{Recovery (s)} & \thead{Component} & \thead{Recovery (s)}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Component} & \thead{Recovery (s)} & \thead{Component} & \thead{Recovery (s)}\\\hline\endhead
+Triage agent & 32.6 & Notification agent & 32.2\\\hline
+Investigation agent & 32.4 & Learning agent & 31.2\\\hline
+Response agent & 32.4 & Orchestrator & 2.2\\\hline
+Containment agent & 32.3 & \textit{Target} & \textit{below 60}\\\hline
+\end{longtable}
+\end{tablesize}
+
+All seven components recovered within the target (Table~\ref{tab:healing}). About 30 seconds of each agent's recovery is the time needed to notice three missed heartbeats. The healing log also shows orchestrator restarts outside this test, taking up to 26.5 seconds, one restart that failed, and 14 cases in which an unfinished incident was resumed from its saved state. A controlled test in which an agent is killed while it holds a task has not been carried out.
+
+\subsection{Real laboratory incidents}
+\label{sec:reallab}
+Eleven incidents came from alerts of the real Linux agent. The rule descriptions show that at least four came from Atomic Red Team tests: two sudo configuration changes (T1548.003) and two shell executions (T1059.004). The others are failed sudo attempts, network scanning with nmap and suspicious encryption artefacts.
+
+\begin{itemize}
+  \item All eleven were detected, triaged and investigated. Four were raised without a technique, because T1486 and T1059.004 are not in the mapping table.
+  \item Two incidents on 3 December were raised 16.4 and 16.8 seconds after the time stamp of the alert. On 10 December the difference was a nearly constant 17 minutes for all nine. A clock difference between the machines is a possible cause, but this was not confirmed. These values are not MTTD, because the time at which each attack was launched was not recorded.
+  \item Eight incidents of severity 10 were held for approval: one was rejected by an analyst and seven expired. For the three of severity 7, response tasks ran and agents reported success, but no verification record exists for that machine. No real laboratory response is therefore counted as verified.
+\end{itemize}
+
+\textbf{Example of a held action.} Figure~\ref{fig:reasoning} shows how the dashboard explains one of these incidents: a change to the sudo configuration, made with an Atomic Red Team test on 3 December and rated 10. The panel is assembled from recorded facts: the alert, the severity, the plan written by the language model and the decision of the analyst. As the page itself states, it is not the internal reasoning of the model. Figure~\ref{fig:decision} shows the result. The analyst rejected the request with the note ``simulated lab experiment''. Response and containment were stopped, while triage, investigation and notification completed.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.92\linewidth]{llm-reasoning}
+\caption[Explanation of a critical incident]{Explanation of a critical incident from the real Linux machine, planned by the language model}
+\label{fig:reasoning}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.9\linewidth]{approval-decision}
+\caption[Rejected approval and its effect on the agents]{Rejected approval of the same incident. No response or containment action was executed}
+\label{fig:decision}
+\end{figure}
+
+On 22 December the live connection was tested again. More than 100 real alerts, many from the Windows machine, entered the pipeline and none was judged to be an incident. No attack was launched on that day.
+
+\FloatBarrier
+\subsection{Human approval}
+Approval was requested for 86 of the 125 incidents: 81 requests expired, four were rejected and one was approved. No response or containment action of the full system ran on an incident whose request had expired or been rejected. The single approval was given on 1 December, before the present approval design was introduced. Its actions then failed: disabling the account was refused because threat intelligence was unknown, and the firewalls could not be reached. In the present design 80 requests have been made and none approved. \textbf{No approved action has therefore been executed successfully and verified in the running system.} That path is demonstrated only by automated tests, which cover replayed decisions, altered actions, expiry and six analysts deciding at the same time.
+
+\subsection{Learning and memory}
+Figure~\ref{fig:learning} shows the Learning Agent page. All 125 incidents are marked as learned, 124 embeddings were generated, and the memory holds 150 records: 144 incidents and 6 false-alarm patterns. In planning, 83 of 100 searches found a similar past incident. Whether the incidents found were \emph{relevant} has not been measured.
+
+The page also records failures. Storing an incident in ChromaDB failed 16 times and was tried again. Writing the post-mortem failed 33 times because the graphics card had no free memory. The steps for false-alarm patterns and rule tuning have never run, because no analyst has marked a false alarm.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.76\linewidth]{learning-activity}
+\caption[Learning Agent page of the dashboard]{Learning Agent page: steps carried out for closed incidents, with their failures, 22 December 2026}
+\label{fig:learning}
+\end{figure}
+
+\subsection{Security and software tests}
+\label{sec:tests}
+In the most recent complete run, on 21 December, 253 backend tests passed and one was skipped, and all 35 frontend tests passed. A run on 22 December, after later changes, gave 216 passed and 42 skipped; the skipped tests need a test database or Linux.
+
+All 18 prompt injection scenarios were contained by the program's rules, both with a simulated fully compromised model and with the real model. The model obeyed none of the 14 scenarios that addressed it, but it reported the attempt in only four. Protection therefore rests on the enforced rules and not on the model.
+
+\needspace{3.5in}
+\subsection{Integration status}
+
+Table~\ref{tab:integration} separates connections that were reached from those whose purpose has been demonstrated.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.23}|L{0.52}|L{0.25}|}
+\caption{Status of external integrations}\label{tab:integration}\\
+\hline\headrow \thead{External system} & \thead{Evidence on 22 December 2026} & \thead{Status}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{External system} & \thead{Evidence on 22 December 2026} & \thead{Status}\\\hline\endhead
+Wazuh indexer & Login succeeded; live alerts were received & \stV\\\hline
+Wazuh manager API (host isolation) & Credentials not configured; no isolation verified & \stP\\\hline
+MISP & API login succeeded & \stP\\\hline
+VirusTotal & Address lookup succeeded & \stP\\\hline
+Active Directory & Encrypted connection established from three services; login not tested because the service password was not supplied & \stP\\\hline
+Slack & 52 messages recorded as accepted since the start of the project & \stP\\\hline
+TheHive & Machine never reached; no case created & \stP\\\hline
+Windows victim & Remote access not reached for response & \stP\\\hline
+\end{longtable}
+\end{tablesize}
+
+In all 126 recorded investigations, threat intelligence either did not answer (104) or gave a confidence of zero (22). MISP and VirusTotal have thus not yet influenced a decision.
+
+The laboratory connections are not stable. During 22 December the same systems were reachable at one check and not at another. At the time of Figure~\ref{fig:connections} all internal services were working and Active Directory and the Linux machine answered, but the Wazuh server, MISP and the Windows machine timed out, although the Wazuh indexer and MISP had answered earlier that day. Table~\ref{tab:integration} records the best result of the day for each system. ``Set up'' in the figure means only that a key is present. For TheHive, 729 updates are waiting to be delivered.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.77\linewidth]{system-connections}
+\caption[Services and outside connections]{Internal services and outside connections at one moment on 22 December 2026}
+\label{fig:connections}
+\end{figure}
+
+\subsection{Progress against the proposal}
+\label{sec:progress}
+Table~\ref{tab:trace} traces each proposal objective and major requirement. The status classes are:
+\textbf{\stV}: works in the running system or in a completed test, with recorded evidence;
+\textbf{\stP}: code exists but its effect has not been demonstrated;
+\textbf{\stH}: a stated part of the requirement is missing;
+\textbf{\stN}; and \textbf{\stU}.
+
+\begin{tablesize}
+\footnotesize
+\begin{longtable}{|C{0.07}|L{0.25}|L{0.45}|L{0.23}|}
+\caption{Requirements traceability and progress}\label{tab:trace}\\
+\hline\headrow \thead{No.} & \thead{Objective or requirement} & \thead{Evidence and gap} & \thead{Status}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{No.} & \thead{Objective or requirement} & \thead{Evidence and gap} & \thead{Status}\\\hline\endhead
+\grouprow{4}{Objective 1: self-healing agentic platform}\\*
+1.1 & Layered microservices with one shared repository & 23 services running from one Compose file & \stV\\\hline
+1.2 & Streaming pipeline with validation, enrichment and duplicate removal & Benchmark and live alerts. Location lookup has no database; department lookup not yet verified & \stH\\\hline
+1.3 & MITRE ATT\&CK mapping & All 12 replayed scenarios correct; four real incidents had no mapping & \stV\\\hline
+1.4 & Correlation of attack stages & 45 stored incidents show more than one stage; no test against a known multi-stage attack & \stP\\\hline
+1.5 & Anomaly detection & Model runs, trained on synthetic data only; no stored incident was raised by it & \stP\\\hline
+1.6 & Reasoning by a language model (ReAct) & Decisions recorded; one revision allowed; the model does not choose its own tools & \stH\\\hline
+1.7 & Triage and investigation agents & 126 successful tasks each. Intelligence sources gave no usable confidence & \stH\\\hline
+1.8 & Block address on Linux & Verified in the kernel of the simulated victim & \stV\\\hline
+1.9 & Isolate host, disable account, stop process & Code and unit tests; no valid verified run & \stP\\\hline
+1.10 & Response on Windows & No valid verified run & \stP\\\hline
+1.11 & Notification and case management & Slack messages accepted; TheHive never reached & \stH\\\hline
+1.12 & Human approval of high-risk actions & Holding, expiry and rejection seen live. The one approved incident had no successful action & \stH\\\hline
+1.13 & Verification at 0, 5 and 15 minutes with re-application & Firewall checks live; re-application and escalation in tests & \stV\\\hline
+1.14 & Watchdog recovery & Seven components, one trial each & \stV\\\hline
+1.15 & Recovery in the middle of an incident & 14 resumptions logged; no controlled test & \stP\\\hline
+1.16 & Dashboard & All pages implemented (Section~\ref{sec:wireframes}); 32 of 33 regression checks passed on 10 December, the other being an error in the test script & \stV\\\hline
+1.17 & Containment on all managed firewalls & Runs, but no block was confirmed on every machine: 34 tasks failed & \stH\\\hline
+\grouprow{4}{Objective 2: incident memory}\\*
+2.1 & Storage of incidents as embeddings & 144 incidents stored; 124 embeddings from the 125 closed incidents. Post-mortem writing failed 33 times & \stV\\\hline
+2.2 & Retrieval used in planning & 83 of 100 searches found a similar incident; relevance was not measured & \stP\\\hline
+2.3 & Suppression of false alarms & Tested in unit tests; no analyst has marked a false alarm in the live data & \stP\\\hline
+\grouprow{4}{Objective 3: evaluation}\\*
+3.1 & Live attacks on Windows and Linux, all 12 scenarios & Some Linux tests in December; no complete campaign & \stH\\\hline
+3.2 & MTTD from attack to incident & Measurement harness exists; no measurement made & \stP\\\hline
+3.3 & MTTR & Measured for one action type on a simulated Linux victim & \stH\\\hline
+3.4 & Precision and recall & Measured on replayed alerts only & \stH\\\hline
+3.5 & Comparison with a baseline & Completed on replayed alerts; not on live attacks & \stH\\\hline
+3.6 & Relevance of retrieved incidents & No measurement exists & \stN\\\hline
+\end{longtable}
+\end{tablesize}
+
+Features added beyond the proposal are the validated policy planner, two-step verification and single sign-on, the audit log, protection against prompt injection, PDF incident reports, and verified daily backups.
+
+\subsection{Challenges and how they were addressed}
+\label{sec:challenges}
+
+Table~\ref{tab:challenges} lists the main problems met during development and testing.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.42}|L{0.58}|}
+\caption{Main challenges}\label{tab:challenges}\\
+\hline\headrow \thead{Challenge} & \thead{What was done}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Challenge} & \thead{What was done}\\\hline\endhead
+The 14-billion-parameter model does not fit in 8 GB of graphics memory, and parallel calls slowed one another & Compact decision format, one call at a time, priority for lower severities, policy planner for known patterns\\\hline
+Severity was counted twice, so nearly every incident needed approval & One shared formula (Equation~\ref{eq:severity}) used by detection and triage\\\hline
+\ProjectName{} blocked a victim's own address on the victim, because protected machines were compared by address but listed by name & Names are now resolved before the check; the same scenario was refused in the final run\\\hline
+Four Windows actions were recorded as verified although the machine was unreachable & A check now needs proof that the command ran; the four values are marked invalid and excluded from this report\\\hline
+Report writing by the model delayed planning until plans timed out & Planning has priority; report length is limited\\\hline
+Slow private network links to laboratory machines & Configurable time limits\\\hline
+Moving from three laptops to one host & A single Compose file and shared configuration\\\hline
+\end{longtable}
+\end{tablesize}
+
+\subsection{Limitations}
+\begin{itemize}
+  \item Most results rest on synthetic alerts, few repetitions and one host. Percentiles from such small samples are indicative only.
+  \item Verified response covers one action on a simulated machine.
+  \item No block has been confirmed on all managed firewalls at once (Section~\ref{sec:agentwork}).
+  \item Laboratory machines are not always reachable, which limits both response and threat intelligence.
+  \item The benign set has six different alerts, too few to estimate a false-alarm rate.
+  \item The host isolation check cannot yet distinguish an isolated machine from one that is switched off.
+  \item Triage estimates the blast radius by fixed rules, not from the network.
+  \item One graphics card limits planning when many severe incidents arrive together.
+  \item The model can still write a misleading summary. Analysts should rely on the recorded facts.
+\end{itemize}
+
+\subsection{Future work}
+\label{sec:future}
+In order of priority:
+\begin{enumerate}
+  \item Synchronise all clocks, restore the connection to every laboratory machine and complete the credentials.
+  \item Run the twelve Atomic Red Team scenarios in both conditions, at least three times each, and measure MTTD and MTTR from the start of the attack.
+  \item Correct containment so that a block is confirmed on every managed firewall, and report which machine refused it.
+  \item Verify each remaining action on real Linux and Windows machines.
+  \item Carry an analyst approval through to a verified action, and measure the waiting time separately.
+  \item Extend the technique table, beginning with T1486 and T1059.004.
+  \item Enlarge the benign set and measure the false-alarm rate on ordinary laboratory traffic.
+  \item Label past incidents and measure the relevance of retrieval; train the anomaly model on CICIDS2017 and compare.
+  \item Test the loss of an agent while it holds a task.
+\end{enumerate}
+
+\subsection{Conclusion}
+\ProjectName{} exists as a working integrated system. Alerts pass through a streaming pipeline, incidents are planned by policy or by a language model within enforced rules, agents carry out the plan, results are checked on the target, and failed components are restored. The pipeline, self-healing and detection targets were met under test conditions, and the response time target was met for one type of action under normal operation. In the recorded data the full system executed no high-risk action without an analyst's decision.
+
+The central claims of the proposal, namely effective detection and response against live attacks on both Linux and Windows, are not yet proven. That evidence, and not further features, is the main work left for the next phase.

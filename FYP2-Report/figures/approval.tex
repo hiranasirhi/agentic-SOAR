@@ -1,0 +1,34 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+% lanes
+\foreach \x/\w/\c/\i/\t in {0/5.0/pNavy/\faProjectDiagram/PROTEGO platform,5.0/3.8/pTeal/\faRobot/AI agents,8.8/3.9/pGreen/\faUserShield/SOC analyst,12.7/3.75/pPlum/\faNetworkWired/Targets and tools}{
+ \draw[draw=pLine!45,fill=\c!4] (\x,0) rectangle (\x+\w,-17.3); \fill[\c] (\x,0) rectangle (\x+\w,-0.75);
+ \node[text=white,font=\sffamily\bfseries\fontsize{8}{9}\selectfont] at (\x+\w/2,-0.375) {\color{white}\i\enspace\t};}
+\tikzset{b/.style={stp,text width=#1}}
+\node[brain,term] (s) at (2.5,-1.4) {Incident detected and planned};
+\node[svc,b=3cm] (t) at (6.9,-2.65) {\textbf{Triage and investigation}\\collect evidence};
+\draw[flow] (s.south) |- (t.west);
+\node[dec,minimum width=4.1cm] (r) at (2.5,-4.3) {Severity $\geq$ 9 or\\privileged account?};
+\draw[flow] (t.south) |- (r.east);
+\node[brain,b=4cm] (q) at (2.5,-6.35) {\textbf{Store request} \texttt{PENDING}\\exact action, parameters,\\SHA-256 hash, 15 min deadline};
+\draw[flow] (r)-- node[lab,right=1pt]{yes} (q);
+\node[ext,b=2.95cm] (sl) at (14.57,-6.35) {\textbf{Message to Slack},\\case update queued};
+\node[human,b=3.1cm] (v) at (10.75,-7.85) {\textbf{Reviews} action, target, reason and findings in the dashboard};
+\draw[flow] (q.east)--(sl.west);
+\draw[flow] (q.south) |- (v.west);
+\node[dec,minimum width=3.1cm] (d) at (10.75,-9.85) {Decision?};
+\draw[flow] (v)--(d);
+\node[dec,minimum width=4.2cm] (c) at (2.5,-9.85) {Session, role, hash\\and state valid?};
+\draw[flow] (d)-- node[lab,pos=0.42]{approve or reject, with the hash shown} (c);
+\node[bad,b=4cm] (x) at (2.5,-12.0) {\textbf{Actions dropped}\\\texttt{REJECTED} or \texttt{EXPIRED};\\expiry is escalated};
+\draw[flow] (c)-- node[lab,right=1pt]{rejected} (x);
+\draw[flow] (d.south) |- node[lab,pos=0.72]{no answer in time} (x.east);
+\node[svc,b=3.1cm] (e) at (6.9,-13.75) {\textbf{Response, containment}\\approved parameters only, checked again};
+\draw[flow] (r.west) -- (0.17,-4.3) |- (e.west); \draw[flow,-] (c.west) -- (0.17,-9.85);
+\node[lab,anchor=west] at (0.25,-5.1) {no: severity 6 to 8}; \node[lab,anchor=west] at (0.25,-10.6) {approved};
+\node[ext,b=2.95cm] (g) at (14.57,-13.75) {\textbf{Change on the target}\\SSH, Wazuh API, LDAP};
+\draw[flow] (e)--(g);
+\node[brain,b=4cm] (y) at (2.5,-15.3) {\textbf{Verify} the real state\\at 0, 5 and 15 minutes};
+\draw[ctrl] (g.south) |- node[lab,pos=0.72]{read back over SSH or API} (y.east);
+\node[brain,term] (a) at (2.5,-16.6) {Audit record, closure, learning};
+\draw[flow] (y)--(a);
+\end{tikzpicture}

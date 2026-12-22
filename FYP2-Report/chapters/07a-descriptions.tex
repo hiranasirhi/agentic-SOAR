@@ -1,0 +1,324 @@
+% Use cases UC-01 to UC-12
+\needspace{3.8in}
+\subsection{UC-01 Detect an incident}
+\label{uc:1}
+\begin{tablesize}
+\captionof{table}{Use case UC-01: Detect an incident}\label{tab:uc1}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Detect an incident}\\\hline
+Requirement & SF1, SF2\\\hline
+Rationale & Attacks must be recognised quickly and described in a common way.\\\hline
+Restriction or Risk & Wazuh must report the event; unknown rules may be missed.\\\hline
+Dependency & Wazuh, Kafka, Redis\\\hline
+Priority & High\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-01: Detect an incident}\\\hline
+Actor & Wazuh\\\hline
+Preconditions & Wazuh is connected and the pipeline is running.\\\hline
+Basic flow & 1. Wazuh raises an alert.\newline 2. The poller reads it and the pipeline normalises and enriches it.\newline 3. The detection engine maps the technique and calculates severity.\newline 4. The incident is published.\\\hline
+Alternate flows & a. Invalid format: the event is stored as failed.\newline b. Routine event: no incident is raised.\newline c. Repeated within 60 seconds: the event joins the open incident.\\\hline
+Post Condition & An incident with technique and severity exists, or none is needed.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-02 Plan the response}
+\label{uc:2}
+\begin{tablesize}
+\captionof{table}{Use case UC-02: Plan the response}\label{tab:uc2}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Plan the response}\\\hline
+Requirement & SF3\\\hline
+Rationale & Each incident needs a plan suited to its context.\\\hline
+Restriction or Risk & The model can be slow or wrong; rules are enforced afterwards.\\\hline
+Dependency & UC-01, Ollama, ChromaDB\\\hline
+Priority & High\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-02: Plan the response}\\\hline
+Actor & Orchestrator (language model as supporting actor)\\\hline
+Preconditions & An incident has been published.\\\hline
+Basic flow & 1. The orchestrator retrieves similar incidents.\newline 2. It selects a planner.\newline 3. The plan is created and checked against the rules.\newline 4. Tasks are made available to the agents.\\\hline
+Alternate flows & a. Model unavailable: a rule-based plan is used.\newline b. Decision breaks a rule: it is returned for one revision.\\\hline
+Post Condition & A stored plan with its reasoning exists.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-03 Investigate the incident}
+\label{uc:3}
+\begin{tablesize}
+\captionof{table}{Use case UC-03: Investigate the incident}\label{tab:uc3}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Investigate the incident}\\\hline
+Requirement & SF4\\\hline
+Rationale & A response should rest on evidence.\\\hline
+Restriction or Risk & External sources may not answer.\\\hline
+Dependency & UC-02, MISP, VirusTotal, indexer\\\hline
+Priority & High\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-03: Investigate the incident}\\\hline
+Actor & Investigation agent\\\hline
+Preconditions & The plan contains an investigation task.\\\hline
+Basic flow & 1. The agent queries all sources at the same time.\newline 2. It builds the 24-hour timeline.\newline 3. It looks for lateral movement.\newline 4. It reports findings and confidence.\\\hline
+Alternate flows & a. No source answers: confidence is unknown.\newline b. Address already checked today: the stored result is used.\\\hline
+Post Condition & Findings are attached to the incident.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-04 Respond to the incident automatically}
+\label{uc:4}
+\begin{tablesize}
+\captionof{table}{Use case UC-04: Respond to the incident automatically}\label{tab:uc4}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Respond to the incident automatically}\\\hline
+Requirement & SF5\\\hline
+Rationale & Fast action limits damage.\\\hline
+Restriction or Risk & A wrong action can disturb users; protection rules apply.\\\hline
+Dependency & UC-02, UC-03, SSH, Wazuh API, Active Directory\\\hline
+Priority & High\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-04: Respond to the incident automatically}\\\hline
+Actor & Response and containment agents\\\hline
+Preconditions & Severity is 6 to 8, and triage and investigation are finished.\\\hline
+Basic flow & 1. The agent receives the task.\newline 2. It checks the protection rules.\newline 3. It performs the action on the target.\newline 4. It records the expected state.\\\hline
+Alternate flows & a. Protected target: the action is skipped.\newline b. Target unreachable: the action is reported as failed.\\\hline
+Post Condition & The action is done, skipped or failed, and recorded.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-05 Approve or reject an action}
+\label{uc:5}
+\begin{tablesize}
+\captionof{table}{Use case UC-05: Approve or reject an action}\label{tab:uc5}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Approve or reject an action}\\\hline
+Requirement & SF6\\\hline
+Rationale & High-risk actions need human judgement.\\\hline
+Restriction or Risk & Late decisions delay the response.\\\hline
+Dependency & UC-03, valid session\\\hline
+Priority & High\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-05: Approve or reject an action}\\\hline
+Actor & SOC analyst\\\hline
+Preconditions & A request is pending and the analyst is signed in.\\\hline
+Basic flow & 1. The analyst opens Approvals (S-07).\newline 2. The system shows action, target, reason and findings.\newline 3. The analyst approves.\newline 4. The system checks session, role and hash, and releases the action.\\\hline
+Alternate flows & a. Reject: a reason is entered and the actions are dropped.\newline b. Time limit passed: the request expires.\newline c. Already decided by another analyst: the decision is refused.\\\hline
+Post Condition & The decision is recorded and the workflow continues.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-06 Verify a response}
+\label{uc:6}
+\begin{tablesize}
+\captionof{table}{Use case UC-06: Verify a response}\label{tab:uc6}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Verify a response}\\\hline
+Requirement & SF7\\\hline
+Rationale & A command that ran is not proof of an effect.\\\hline
+Restriction or Risk & An unreachable target cannot be judged.\\\hline
+Dependency & UC-04 or UC-05\\\hline
+Priority & High\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-06: Verify a response}\\\hline
+Actor & Verification service\\\hline
+Preconditions & An expected state has been recorded.\\\hline
+Basic flow & 1. The service checks the target at once.\newline 2. It checks again after 5 and 15 minutes.\newline 3. It records each result.\\\hline
+Alternate flows & a. Change missing: it is applied again.\newline b. Change missing a second time: the incident is escalated.\\\hline
+Post Condition & The response is confirmed, unknown or escalated.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-07 Recover a failed component}
+\label{uc:7}
+\begin{tablesize}
+\captionof{table}{Use case UC-07: Recover a failed component}\label{tab:uc7}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Recover a failed component}\\\hline
+Requirement & SF8\\\hline
+Rationale & The platform must keep working without an operator.\\\hline
+Restriction or Risk & Repeated restarts can hide a deeper fault.\\\hline
+Dependency & Docker engine\\\hline
+Priority & High\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-07: Recover a failed component}\\\hline
+Actor & Watchdog\\\hline
+Preconditions & The watchdog is running and is not paused.\\\hline
+Basic flow & 1. The watchdog notices a missing heartbeat.\newline 2. It records the exit code and recent log.\newline 3. It restarts the container.\newline 4. It confirms recovery and records the time.\\\hline
+Alternate flows & a. Restart fails or repeats: a person is notified.\newline b. Orchestrator failed: open incidents are resumed.\\\hline
+Post Condition & The component works again or the fault is escalated.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-08 Learn from a closed incident}
+\label{uc:8}
+\begin{tablesize}
+\captionof{table}{Use case UC-08: Learn from a closed incident}\label{tab:uc8}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Learn from a closed incident}\\\hline
+Requirement & SF9\\\hline
+Rationale & Experience should improve later decisions.\\\hline
+Restriction or Risk & Poor descriptions reduce the value of retrieval.\\\hline
+Dependency & UC-06, ChromaDB\\\hline
+Priority & Medium\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-08: Learn from a closed incident}\\\hline
+Actor & Learning agent\\\hline
+Preconditions & An incident is closed.\\\hline
+Basic flow & 1. The agent waits for the first verification.\newline 2. It records the metrics.\newline 3. It stores the narrative and embedding.\newline 4. It writes a post-mortem and rule suggestions.\\\hline
+Alternate flows & a. Nothing verified: no MTTR is recorded.\newline b. Memory unavailable: the step is tried again.\\\hline
+Post Condition & The incident is marked as learned.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-09 Mark a false alarm}
+\label{uc:9}
+\begin{tablesize}
+\captionof{table}{Use case UC-09: Mark a false alarm}\label{tab:uc9}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Mark a false alarm}\\\hline
+Requirement & SF9\\\hline
+Rationale & Repeated false alarms waste time.\\\hline
+Restriction or Risk & A wrong mark can hide a real attack.\\\hline
+Dependency & UC-08\\\hline
+Priority & Medium\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-09: Mark a false alarm}\\\hline
+Actor & SOC analyst\\\hline
+Preconditions & The analyst is signed in and an incident is open on screen.\\\hline
+Basic flow & 1. The analyst opens the incident (S-06).\newline 2. The analyst selects the false alarm function and gives a reason.\newline 3. The pattern is stored in memory.\\\hline
+Alternate flows & a. Viewer role: the function is not offered.\\\hline
+Post Condition & Later matches receive a lower severity.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-10 Review an incident}
+\label{uc:10}
+\begin{tablesize}
+\captionof{table}{Use case UC-10: Review an incident}\label{tab:uc10}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Review an incident}\\\hline
+Requirement & SF11\\\hline
+Rationale & Analysts need to understand what happened and why.\\\hline
+Restriction or Risk & None beyond access control.\\\hline
+Dependency & UC-02\\\hline
+Priority & High\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-10: Review an incident}\\\hline
+Actor & SOC analyst, viewer\\\hline
+Preconditions & The user is signed in.\\\hline
+Basic flow & 1. The user searches the queue (S-05).\newline 2. The user opens an incident.\newline 3. The system shows findings, reasoning, timeline and checks.\newline 4. The user downloads the PDF report if needed.\\\hline
+Alternate flows & a. Incident does not exist: a message is shown.\\\hline
+Post Condition & No data is changed.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-11 Sign in}
+\label{uc:11}
+\begin{tablesize}
+\captionof{table}{Use case UC-11: Sign in}\label{tab:uc11}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Sign in}\\\hline
+Requirement & SF11\\\hline
+Rationale & Only authorised people may use the platform.\\\hline
+Restriction or Risk & Stolen passwords; reduced by the second step and limits on attempts.\\\hline
+Dependency & Session store\\\hline
+Priority & High\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-11: Sign in}\\\hline
+Actor & All users\\\hline
+Preconditions & The user has an active account.\\\hline
+Basic flow & 1. The user enters name and password (S-02).\newline 2. The system asks for the second step if it is enabled.\newline 3. The system opens the Overview.\\\hline
+Alternate flows & a. Wrong details: a general message is shown and attempts are limited.\newline b. Single sign-on: the identity provider confirms the user.\newline c. Account pending or disabled: access is refused.\\\hline
+Post Condition & A session exists and the sign-in is in the audit log.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
+
+\needspace{3.8in}
+\subsection{UC-12 Manage users}
+\label{uc:12}
+\begin{tablesize}
+\captionof{table}{Use case UC-12: Manage users}\label{tab:uc12}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Title} & \thead{Manage users}\\\hline
+Requirement & SF11\\\hline
+Rationale & Rights must match responsibilities.\\\hline
+Restriction or Risk & Too many rights weaken control.\\\hline
+Dependency & UC-11\\\hline
+Priority & Medium\\\hline
+\end{tabular}
+
+\vspace{3pt}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tabular}{|L{0.24}|L{0.76}|}
+\hline\headrow \thead{Use case} & \thead{UC-12: Manage users}\\\hline
+Actor & Administrator\\\hline
+Preconditions & The administrator is signed in.\\\hline
+Basic flow & 1. The administrator opens Users (S-13).\newline 2. The administrator approves an account or changes its role.\newline 3. The system applies the change and ends the user's sessions if needed.\\\hline
+Alternate flows & a. Account from single sign-on: the role is managed by the identity provider.\\\hline
+Post Condition & The change is active and in the audit log.\\\hline
+\end{tabular}
+\end{minipage}
+\end{tablesize}
