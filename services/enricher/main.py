@@ -27,7 +27,7 @@ from kafka import KafkaConsumer, KafkaProducer
 sys.stdout.reconfigure(line_buffering=True)
 sys.path.insert(0, "/app")
 
-from shared import timing
+from shared import ad, timing
 from shared.constants import (
     TOPIC_NORMALIZED, TOPIC_ENRICHED, PIPELINE_HEARTBEAT_EVENT_TYPE,
 )
@@ -40,9 +40,6 @@ GEOIP_DB_PATH = env("GEOIP_DB_PATH", default="/app/geoip/GeoLite2-City.mmdb")
 ENABLE_ONLINE_GEOIP = env_bool("ENABLE_ONLINE_GEOIP", default=False)
 
 AD_SERVER = env("AD_SERVER", default="")
-AD_BIND_USER = env("AD_BIND_USER", default="")
-AD_BIND_PASS = env("AD_BIND_PASS", default="")
-AD_BASE_DN = env("AD_BASE_DN", default="dc=lab,dc=local")
 
 
 def safe_json(message):
@@ -190,12 +187,8 @@ def get_user_department(username: str):
 
     department = ""
     try:
-        from ldap3 import Server, Connection, ALL
-        from ldap3.utils.conv import escape_filter_chars
-        conn = Connection(Server(AD_SERVER, get_info=ALL, connect_timeout=3),
-                          user=AD_BIND_USER, password=AD_BIND_PASS,
-                          auto_bind=True, receive_timeout=3)
-        conn.search(AD_BASE_DN, f"(sAMAccountName={escape_filter_chars(username)})", attributes=["department"])
+        conn = ad.connect(default_timeout=3)
+        conn.search(ad.base_dn(), ad.user_filter(username), attributes=["department"])
         if conn.entries and "department" in conn.entries[0]:
             department = str(conn.entries[0].department.value or "")
         conn.unbind()

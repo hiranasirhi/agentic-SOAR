@@ -1,0 +1,39 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+% decision core
+\draw[zone,draw=pNavy,fill=pNavyL!50] (2.9,0.5) rectangle (13.5,-3.25);
+\node[ztitle,text=pNavy,anchor=north west] at (3.05,0.42) {DECIDES};
+\cmp[brain]{o}{8.2}{-0.75}{5.6}{1.25}{\faProjectDiagram}{Orchestrator}{LangGraph workflow, one saved state per incident}
+\cmp[brain]{l}{4.75}{-2.45}{3.2}{1.05}{\faMicrochip}{Language model}{proposes a decision}
+\cmp[brain]{r}{8.2}{-2.45}{3.2}{1.05}{\faGavel}{Safety rules}{always applied}
+\cmp[data]{m}{11.65}{-2.45}{3.2}{1.05}{\faBrain}{Shared memory}{similar incidents}
+\draw[both] (o.south-|l.60)--(l.60); \draw[both] (o)--(r); \draw[both] (o.south-|m.120)--(m.120);
+\cmp[data]{k}{1.15}{-0.75}{2.3}{1.1}{\faStream}{Incident}{from Kafka}
+\draw[flow] (k)--(o);
+\cmp[human]{h}{15.3}{-0.75}{2.35}{1.1}{\faUserShield}{Analyst}{approves}
+\draw[both] (h)--(o);
+% bus
+\node[bar,minimum width=16.2cm] (bus) at (8.25,-4.3) {};
+\draw[trunkboth] (8.2,-3.25)--(8.2,-4.22);
+\node[lab] at (11.6,-3.8) {task queue: request work, return result (HTTP)};
+% executors
+\newcommand{\ag}[7][svc]{% name x icon title lines tools
+  \node[#1,comp,minimum width=2.5cm,minimum height=2.2cm] (#2) at (#3,-6.4) {};
+  \node at (#3,-5.65) {\fontsize{13}{14}\selectfont\color{pTeal}#4};
+  \node at (#3,-6.15) {\textbf{#5}};
+  \node[font=\dsmall,align=center,text width=2.3cm,anchor=north] at (#3,-6.38) {#6};
+  \node[ext,comp,font=\dsmall,minimum width=2.5cm,text width=2.25cm,minimum height=1.0cm] (#2x) at (#3,-8.6) {#7};
+  \draw[both] (#2.north)--(#2.north|-bus.south); \draw[flow] (#2)--(#2x);}
+\ag{t}{1.4}{\faBalanceScale}{Triage}{confirms severity, sets the handling band}{false alarm memory}
+\ag{i}{4.14}{\faSearch}{Investigation}{reputation, 24 h timeline, spread}{VirusTotal, MISP, indexer}
+\ag{p}{6.88}{\faBolt}{Response}{acts on the attacked machine}{SSH, Wazuh API, LDAP}
+\ag{c}{9.62}{\faIcon{shield-alt}}{Containment}{blocks the attacker everywhere}{SSH to every firewall}
+\ag{n}{12.36}{\faBell}{Notification}{report and messages}{Slack, TheHive, model}
+\ag{e}{15.1}{\faGraduationCap}{Learning}{after closure: metrics, memory, review}{ChromaDB, model}
+% order of execution
+\draw[subzone,draw=pTeal] (0.05,-4.98) rectangle (5.5,-7.65); \draw[subzone,draw=pAmber] (5.56,-4.98) rectangle (10.95,-7.65);
+\node[num] at (0.3,-9.6) {1}; \node[anchor=west,font=\dsmall] at (0.5,-9.6) {assess, in parallel};
+\node[num] at (5.8,-9.6) {2}; \node[anchor=west,font=\dsmall] at (6.0,-9.6) {act, after 1 and any approval};
+\node[num] at (11.3,-9.6) {3}; \node[anchor=west,font=\dsmall] at (11.5,-9.6) {inform};
+\node[num] at (13.95,-9.6) {4}; \node[anchor=west,font=\dsmall] at (14.15,-9.6) {learn};
+\node[ztitle,anchor=west] at (0,-3.95) {EXECUTE};
+\end{tikzpicture}

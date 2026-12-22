@@ -1,0 +1,53 @@
+% =====================================================================
+%  PROTEGO: FYP-2 report, Air University template
+%  Overleaf: upload this folder, set main.tex as the main document and
+%  use the pdfLaTeX compiler (the default). See README.md.
+% =====================================================================
+\documentclass[12pt,letterpaper,oneside]{report}
+
+\input{projectinfo}     % names, IDs, dates: the only file to edit for them
+\input{preamble}
+
+\begin{document}
+
+% ---------- Front matter (numbered 1, 2, ... as in the template) ------
+\pagenumbering{arabic}
+\hypersetup{pageanchor=false}
+\input{frontmatter/01-titlepage}
+\pagestyle{front}
+\input{frontmatter/02-projectdetails}
+\input{frontmatter/03-changerecord}
+\input{frontmatter/04-approval}
+\input{frontmatter/05-dedication}
+\input{frontmatter/06-acknowledgements}
+\input{frontmatter/07-executivesummary}
+\input{frontmatter/08-contents}
+\input{frontmatter/09-abbreviations}
+
+% ---------- Main matter (numbering restarts at 1, as in the template) -
+\clearpage
+\pagenumbering{arabic}
+\pagestyle{protego}
+\hypersetup{pageanchor=true}
+\setcounter{table}{0}\setcounter{figure}{0}
+\input{chapters/01-introduction}
+\input{chapters/02-methodology}
+\input{chapters/03-datacollection}
+\input{chapters/04-experiments}
+\input{chapters/05-businessmodel}
+\input{chapters/06-srs}
+\input{chapters/07-usecases}
+\input{chapters/08-gantt}
+
+% ---------- Bibliography ----------------------------------------------
+\clearpage
+\phantomsection
+\addcontentsline{toc}{chapter}{Bibliography}
+\renewcommand{\bibname}{Bibliography}
+\begin{singlespace}
+\let\MakeUppercase\relax  % running header in title case
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{singlespace}
+
+\end{document}

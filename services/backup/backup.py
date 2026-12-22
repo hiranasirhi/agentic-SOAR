@@ -40,6 +40,7 @@ KEEP_WEEKLY = int(os.getenv("BACKUP_KEEP_WEEKLY", "4"))
 KEEP_MONTHLY = int(os.getenv("BACKUP_KEEP_MONTHLY", "6"))
 CHROMA_URL = os.getenv("CHROMA_EXPORT_URL", "http://orchestrator:8000/internal/backup/chroma")
 TABLES = ("incidents", "approval_requests", "audit_log", "learning_events", "dashboard_users", "agent_actions")
+CHROMA_WAIT = int(os.getenv("BACKUP_CHROMA_WAIT_SECONDS", "300"))
 STATUS_KEY = "backup:status"
 
 
@@ -92,11 +93,25 @@ def backup_postgres(dest: Path) -> dict:
     return {"row_counts_at_start": counts, "entries": listing.count("\n")}
 
 
+def open_chroma(token: str):
+    """The export stream. The orchestrator may still be starting (host reboot),
+    so a refused connection is retried for CHROMA_WAIT seconds."""
+    deadline = time.monotonic() + CHROMA_WAIT
+    while True:
+        try:
+            return requests.get(CHROMA_URL, headers={"X-Backup-Token": token}, stream=True, timeout=(10, 600))
+        except requests.exceptions.ConnectionError:
+            if time.monotonic() >= deadline:
+                raise
+            log("orchestrator not reachable yet - retrying in 5s")
+            time.sleep(5)
+
+
 def backup_chroma(dest: Path) -> dict:
     token = os.getenv("BACKUP_TOKEN", "")
     if not token:
         return {"skipped": "BACKUP_TOKEN not set"}
-    with requests.get(CHROMA_URL, headers={"X-Backup-Token": token}, stream=True, timeout=(10, 600)) as r:
+    with open_chroma(token) as r:
         if r.status_code != 200:
             raise RuntimeError(f"ChromaDB export answered HTTP {r.status_code}")
         with gzip.open(dest, "wb", compresslevel=6) as f:

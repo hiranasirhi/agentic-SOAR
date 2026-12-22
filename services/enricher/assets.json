@@ -28,5 +28,25 @@
     "criticality": "high",
     "hostname": "linux-sim",
     "department": "Engineering"
+  },
+  "100.98.120.36": {
+    "criticality": "critical",
+    "hostname": "wazuh-manager",
+    "department": "Security Operations"
+  },
+  "100.123.12.124": {
+    "criticality": "critical",
+    "hostname": "samba-dc",
+    "department": "IT Infrastructure"
+  },
+  "100.81.98.80": {
+    "criticality": "high",
+    "hostname": "DESKTOP-MUI6CVV",
+    "department": "Finance"
+  },
+  "100.109.212.51": {
+    "criticality": "high",
+    "hostname": "wazuh-agent-VirtualBox",
+    "department": "Engineering"
   }
 }

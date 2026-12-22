@@ -1,0 +1,262 @@
+% The template prints this heading on one line
+\titleformat{\chapter}[block]{\centering\fontsize{20}{26}\selectfont}{\textbf{Chapter \thechapter:}}{0.4em}{}[{\vspace{-2pt}\centering\color{pAqua}\rule{0.22\linewidth}{1.6pt}}]
+\chapter{Software Requirement Specifications}
+\label{ch:srs}
+
+\section{Introduction}
+\subsection{Purpose}
+This chapter specifies the requirements of \ProjectName{}, version 3.0 of the dashboard and the services of the repository as inspected on 22 December 2026. It covers the whole platform. Requirements are stated as what the system shall do. Whether each is already met is shown in the progress table (Table~\ref{tab:trace}).
+
+\subsection{Document Conventions}
+Functional requirements are numbered \textbf{REQ-SF}\textit{x}\textbf{-}\textit{y}, where \textit{x} is the system feature and \textit{y} the requirement. Non-functional requirements use \textbf{REQ-NF}. ``Shall'' marks a mandatory requirement. Priority is High, Medium or Low. Screens are numbered \textbf{S-01} onwards and use cases \textbf{UC-01} onwards.
+
+\subsection{Intended Audience and Reading Suggestions}
+\begin{itemize}
+  \item \textbf{Supervisor and examiners}: the product scope, then Section~\ref{sec:features}.
+  \item \textbf{Developers}: the whole chapter, with Chapter~\ref{ch:methodology} for the design.
+  \item \textbf{Testers}: Sections~\ref{sec:features} and~\ref{sec:nfr}, with the use cases in Chapter~\ref{ch:usecases}.
+  \item \textbf{SOC analysts}: the user interfaces and use cases.
+\end{itemize}
+
+\subsection{Product Scope}
+The software receives security alerts, turns them into incidents, plans and carries out a response with human control of risky actions, verifies the result, repairs its own components and learns from closed incidents. Its benefit is less manual work per incident together with a complete record of what was decided and why. The project objectives are given in Section~\ref{sec:objectives}.
+
+\section{Overall Description}
+\subsection{Product Perspective}
+\ProjectName{} is a new, self-contained product that depends on external security tools. It takes alerts from Wazuh and acts on machines through SSH, the Wazuh API and Active Directory. Figures~\ref{fig:architecture} and~\ref{fig:deployment} show its place among these systems.
+
+\subsection{User Classes and Characteristics}
+\begin{tablesize}
+\begin{longtable}{|L{0.20}|L{0.46}|L{0.34}|}
+\caption{User classes}\label{tab:users}\\
+\hline\headrow \thead{User class} & \thead{Rights} & \thead{Characteristics}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{User class} & \thead{Rights} & \thead{Characteristics}\\\hline\endhead
+SOC analyst & View everything except administration; approve or reject actions; add notes; take ownership; mark false alarms & Daily user with security knowledge\\\hline
+Administrator & All analyst rights; manage users and roles; read the audit log & Few users; responsible for the installation\\\hline
+Viewer & Read-only access & Managers, trainees; default role of a new account\\\hline
+\end{longtable}
+\end{tablesize}
+
+\subsection{Operating Environment}
+\begin{itemize}
+  \item Host: Windows with Docker Desktop, as used in this project. Services run in Linux containers.
+  \item Language model: Ollama on the host with Qwen2.5 14B; a graphics card with 8 GB was used.
+  \item Main software: Python services, FastAPI, Kafka 7.4 (Confluent images), Redis Stack 7.4, PostgreSQL 15, ChromaDB, React 19.
+  \item Client: a current web browser.
+\end{itemize}
+
+\subsection{Design and Implementation Constraints}
+\begin{itemize}
+  \item Incident planning shall use a locally hosted model.
+  \item Credentials shall be kept in a configuration file outside version control.
+  \item One graphics card allows only one model call at a time.
+  \item Machines must be listed in an inventory before the platform may act on them.
+  \item Linux targets need SSH access and limited administrator rights for the response account.
+\end{itemize}
+
+\subsection{Assumptions and Dependencies}
+\begin{itemize}
+  \item Wazuh detects the attack and raises an alert. The platform cannot respond to what Wazuh does not report.
+  \item The clocks of all machines are synchronised; otherwise detection times are wrong.
+  \item External systems (Wazuh, MISP, VirusTotal, Active Directory, TheHive, Slack) are reachable and their credentials are valid.
+\end{itemize}
+
+\section{External Interface Requirements}
+\subsection{User Interfaces}
+The user interface is a web dashboard with a dark theme. All signed-in pages share a side menu, a search field and a status indicator, and refresh every 10 seconds. Forms show errors beside the field concerned. The dashboard adapts to different screen sizes.
+
+\subsection{Wireframes/Mockups}
+\label{sec:wireframes}
+Table~\ref{tab:screens} gives each screen a unique number and name. Figure~\ref{fig:navigation} shows the movement between screens. A visitor reaches the overview only through the sign-in page. From there the side menu leads to every other screen, in three groups. Incident detail is opened from the queue or from an approval, and two screens are visible only to administrators.
+
+\begin{tablesize}
+\begin{longtable}{|C{0.09}|L{0.25}|L{0.46}|L{0.20}|}
+\caption{Screens of the dashboard}\label{tab:screens}\\
+\hline\headrow \thead{No.} & \thead{Screen} & \thead{Purpose} & \thead{Access}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{No.} & \thead{Screen} & \thead{Purpose} & \thead{Access}\\\hline\endhead
+S-01 & Website & Introduces the platform & Public\\\hline
+S-02 & Sign in & Password, second step or single sign-on & Public\\\hline
+S-03 & Request access & Creates a pending account & Public\\\hline
+S-04 & Overview & Current situation, agent health, recent activity & All roles\\\hline
+S-05 & Incidents & Queue with search and filters & All roles\\\hline
+S-06 & Incident detail & Attack, findings, reasoning, timeline, verification, report & All roles\\\hline
+S-07 & Approvals & Decide on waiting actions & All roles view; analyst and administrator decide\\\hline
+S-08 & Metrics & Response times, trends, stage latency & All roles\\\hline
+S-09 & Agent Health & Heartbeats, work and errors of each agent & All roles\\\hline
+S-10 & Learning Agent & Knowledge base and learning steps & All roles\\\hline
+S-11 & Verification & Results of the checks on changed machines & All roles\\\hline
+S-12 & Self-Healing \& System & Pipeline, services, connections, backups & All roles\\\hline
+S-13 & Users & Approve accounts, change roles & Administrator\\\hline
+S-14 & Audit Log & Sign-ins, decisions, account changes & Administrator\\\hline
+S-15 & Account security & Two-step verification, sessions & Signed-in user\\\hline
+\end{longtable}
+\end{tablesize}
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/navigation}
+\caption{Navigation between screens}
+\label{fig:navigation}
+\end{figure}
+
+The figures below are screenshots of the running dashboard, taken on 22 December 2026 with a real analyst account. They take the place of mock-ups. The other screens appear with the results they show: live alerts in Figure~\ref{fig:livealerts}, S-08 in Figure~\ref{fig:metrics}, S-09 in Figure~\ref{fig:agenthealth}, S-10 in Figure~\ref{fig:learning}, the checks of S-11 in Figure~\ref{fig:timeline} and S-12 in Figure~\ref{fig:connections}.
+
+\textbf{Public screens.} The website (Figure~\ref{fig:s01}) introduces the platform. A user signs in on S-02 (Figure~\ref{fig:s02}) or asks for an account on S-03 (Figure~\ref{fig:s03}); an administrator must approve a new account before it can be used.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.86\linewidth]{protego-website}
+\caption[S-01 Website]{S-01 Website. The panel on the right is an illustration with sample data, as labelled on the page}
+\label{fig:s01}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\begin{minipage}[t]{0.47\linewidth}\centering
+\shot{protego-login}
+\caption{S-02 Sign in}\label{fig:s02}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\linewidth}\centering
+\shot{request-access}
+\caption{S-03 Request access}\label{fig:s03}
+\end{minipage}
+\end{figure}
+
+\textbf{Overview.} S-04 (Figure~\ref{fig:overview}) answers three questions at a glance: whether the platform is healthy, whether anything is waiting, and what the agents are doing. In this capture the platform asks for attention because seven outside connections were not ready.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.9\linewidth]{dashboard-overview}
+\caption{S-04 Overview, with platform health, incidents over time and agent state}
+\label{fig:overview}
+\end{figure}
+
+\textbf{Incident queue.} S-05 (Figure~\ref{fig:queue}) lists every incident with severity, technique, source, target, status and owner, and can be filtered by each. The incidents shown come from the replay benchmark; ``Timed out'' marks a request for approval that expired.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.8\linewidth]{incident-queue}
+\caption{S-05 Incidents, the queue with its filters}
+\label{fig:queue}
+\end{figure}
+
+\textbf{Incident detail.} S-06 (Figure~\ref{fig:detail}) brings together everything known about one incident. The strip at the top shows how far it has progressed, with failed steps in red. Below it are the facts of the attack and the findings of the agents. The page continues with the reason for the plan, the result of each task, the timeline and the checks. This is the incident whose timeline is shown in Figure~\ref{fig:timeline}.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.8\linewidth]{incident-details}
+\caption{S-06 Incident detail of a replayed SSH brute force attack}
+\label{fig:detail}
+\end{figure}
+
+\textbf{Approvals.} S-07 (Figure~\ref{fig:approvals}) shows requests that are waiting for a decision and, below them, serious incidents that no analyst has reviewed. No request was waiting when the screenshot was taken, so the form with the approve and reject buttons is not shown. A completed decision is shown in Figure~\ref{fig:decision}.
+
+\begin{figure}[!htbp]
+\centering
+\shot[0.84\linewidth]{human-approval}
+\caption{S-07 Approvals, with no request waiting and the list of incidents to review}
+\label{fig:approvals}
+\end{figure}
+
+\textbf{Administrator screens.} S-13 and S-14 need an administrator account with two-step verification. They were not captured for this draft, and Figure~\ref{fig:shots} reserves their place.
+
+\begin{figure}[!htbp]
+\centering
+\shotplaceholder{1.3in}{S-13 Users and S-14 Audit Log\\(to be captured by an administrator; names and addresses to be covered)}
+\caption{Administrator screens, to be added by the group}
+\label{fig:shots}
+\end{figure}
+
+\subsection{Hardware Interfaces}
+The platform has no special hardware interface. It uses the host's network adapter to reach other machines and, through Ollama, the host's graphics card.
+
+\subsection{Software Interfaces}
+Table~\ref{tab:swinterfaces} lists the systems that the platform exchanges data with.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.24}|L{0.30}|L{0.46}|}
+\caption{Software interfaces}\label{tab:swinterfaces}\\
+\hline\headrow \thead{System} & \thead{Interface} & \thead{Data exchanged}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{System} & \thead{Interface} & \thead{Data exchanged}\\\hline\endhead
+Wazuh indexer & HTTPS search API & Alerts read; enriched events written and searched\\\hline
+Wazuh manager & HTTPS REST API & Host isolation command\\\hline
+Ollama & HTTP API & Incident summary sent; decision or report returned\\\hline
+MISP, VirusTotal & HTTPS REST API & Address sent; reputation returned\\\hline
+Active Directory & LDAP with StartTLS or LDAPS & User department read; account disabled\\\hline
+Victim machines & SSH & Firewall, account and process commands\\\hline
+TheHive, Slack & HTTPS REST API, webhook & Cases and messages\\\hline
+PostgreSQL, Redis, ChromaDB & Native protocols; ChromaDB as an embedded library & Records, live state, embeddings\\\hline
+\end{longtable}
+\end{tablesize}
+
+\subsection{Communications Interfaces}
+Services exchange JSON messages through Kafka and JSON over HTTP. Browsers connect by HTTPS through a reverse proxy, which redirects plain HTTP. Service ports are bound to the local machine by default. A push interface for Wazuh alerts is available and requires a secret token.
+
+\section{System Features}
+\label{sec:features}
+\input{chapters/06a-features}
+
+\section{Nonfunctional Requirements}
+\label{sec:nfr}
+\subsection{Performance Requirements}
+\begin{itemize}
+  \item \textbf{REQ-NF-1}: An alert shall pass through the pipeline in less than 15 seconds.
+  \item \textbf{REQ-NF-2}: An attack shall be detected in less than 60 seconds from its execution.
+  \item \textbf{REQ-NF-3}: The first verified response to an incident of severity 1 to 8 shall occur within 8 minutes.
+\end{itemize}
+
+\subsection{Safety Requirements}
+\begin{itemize}
+  \item \textbf{REQ-NF-4}: The platform shall never block its own addresses, protected addresses or managed machines.
+  \item \textbf{REQ-NF-5}: It shall never disable protected accounts or stop system and security processes.
+  \item \textbf{REQ-NF-6}: If approval cannot be checked, the action shall be held.
+\end{itemize}
+
+\subsection{Security Requirements}
+\begin{itemize}
+  \item \textbf{REQ-NF-7}: Every dashboard function except the public pages shall require sign-in, and rights shall follow the user's role.
+  \item \textbf{REQ-NF-8}: Passwords shall be stored only as salted hashes, and second-factor secrets encrypted.
+  \item \textbf{REQ-NF-9}: Text from alerts shall be treated as untrusted data in every prompt.
+  \item \textbf{REQ-NF-10}: Sign-ins, decisions and account changes shall be recorded in an audit log.
+\end{itemize}
+
+\subsection{Usability Requirements}
+\begin{itemize}
+  \item \textbf{REQ-NF-11}: An approval request shall show the exact action, its target and the reason in plain language.
+  \item \textbf{REQ-NF-12}: Data on screen shall be refreshed without action by the user.
+\end{itemize}
+
+\subsection{Reliability Requirements}
+\begin{itemize}
+  \item \textbf{REQ-NF-13}: A failed agent or orchestrator shall recover within 60 seconds.
+  \item \textbf{REQ-NF-14}: Failure of an external system shall not stop the handling of an incident.
+  \item \textbf{REQ-NF-15}: A verified backup of the records and the memory shall be made every day.
+\end{itemize}
+
+\subsection{Maintainability/Supportability Requirements}
+\begin{itemize}
+  \item \textbf{REQ-NF-16}: Services shall share one definition of settings, data models and safety rules.
+  \item \textbf{REQ-NF-17}: Automated tests shall run on every proposed change.
+\end{itemize}
+
+\subsection{Portability Requirements}
+\begin{itemize}
+  \item \textbf{REQ-NF-18}: The platform shall start from one Docker Compose file, with all differences between installations in the configuration file.
+\end{itemize}
+
+\subsection{Efficiency Requirements}
+\begin{itemize}
+  \item \textbf{REQ-NF-19}: The language model shall be used only for incidents that a validated policy does not cover.
+  \item \textbf{REQ-NF-20}: Threat intelligence results shall be reused for 24 hours.
+\end{itemize}
+
+\section{Domain Requirements}
+\begin{itemize}
+  \item \textbf{REQ-DR-1}: Techniques shall be named by MITRE ATT\&CK identifiers.
+  \item \textbf{REQ-DR-2}: MTTD shall be measured from the execution of the attack, and MTTR only to a response confirmed on the target.
+  \item \textbf{REQ-DR-3}: Missing threat intelligence shall be recorded as unknown and never as harmless.
+  \item \textbf{REQ-DR-4}: Evidence of each incident (alert, decisions, actions and checks) shall be kept for later review.
+\end{itemize}

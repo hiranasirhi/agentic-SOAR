@@ -1,0 +1,16 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+\newcommand{\ph}[7]{% name x y number icon title text
+ \node[svc,comp,minimum width=4.9cm,minimum height=2.0cm] (#1) at (#2,#3) {};
+ \fill[pTeal,rounded corners=2.5pt] ($(#1.north west)$) rectangle ($(#1.south west)+(0.85,0)$);
+ \node[text=white,font=\sffamily\bfseries\fontsize{13}{14}\selectfont] at ($(#1.west)+(0.42,0.4)$) {#4};
+ \node[font=\fontsize{11}{12}\selectfont] at ($(#1.west)+(0.42,-0.4)$) {\color{white}#5};
+ \node[anchor=west,align=left,text width=3.75cm] at ($(#1.west)+(0.95,0)$) {\textbf{#6}\\[1pt]{\dsmall #7}};}
+\ph{a}{2.5}{0}{1}{\faServer}{Infrastructure}{laboratory machines, Wazuh, Docker environment}
+\ph{b}{8.2}{0}{2}{\faStream}{Data pipeline}{Kafka topics, normalisation, enrichment}
+\ph{c}{13.9}{0}{3}{\faProjectDiagram}{Detection, orchestrator}{ATT\&CK mapping, severity, planners, model}
+\ph{d}{13.9}{-3.1}{4}{\faRobot}{Specialist agents}{six roles, safety rules, human approval}
+\ph{e}{8.2}{-3.1}{5}{\faHeartbeat}{Self-healing, dashboard}{watchdog, verification, React interface}
+\ph{f}{2.5}{-3.1}{6}{\faChartLine}{Evaluation}{replay benchmark, laboratory tests}
+\draw[trunk] (a)--(b);\draw[trunk] (b)--(c);\draw[trunk] (c)--(d);\draw[trunk] (d)--(e);\draw[trunk] (e)--(f);
+\draw[ctrl,draw=pTeal,line width=1pt] (f)-- node[lab]{findings start the next iteration} (a);
+\end{tikzpicture}

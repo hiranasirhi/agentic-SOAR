@@ -1,0 +1,23 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+\cmp[plainb]{a}{1.55}{0}{3.0}{1.05}{\faHome}{S-01}{Website}
+\cmp[plainb]{c}{1.55}{-1.6}{3.0}{1.05}{\faUserPlus}{S-03}{Request access}
+\cmp[plainb]{b}{6.6}{0}{3.0}{1.05}{\faIcon{sign-in-alt}}{S-02}{Sign in}
+\cmp{d}{11.7}{0}{3.0}{1.05}{\faIcon{tachometer-alt}}{S-04}{Overview}
+\draw[both] (a)--(b); \draw[flow] (a)--(c); \draw[both] (c.east) -| (b.south); \draw[flow] (b)-- node[lab,above=1pt,fill=none]{signed in} (d);
+\draw[band] (0,-2.75) rectangle (16.45,-8.55);
+\foreach \y/\t in {-3.6/MONITOR,-5.55/PLATFORM,-7.5/ACCOUNT} \node[tab,minimum width=1.95cm] at (1.15,\y) {\t};
+\cmp{e}{3.95}{-3.6}{3.0}{1.05}{\faIcon{list-alt}}{S-05}{Incidents}
+\cmp{f}{7.25}{-3.6}{3.0}{1.05}{\faIcon{file-alt}}{S-06}{Incident detail}
+\cmp{g}{10.55}{-3.6}{3.0}{1.05}{\faUserCheck}{S-07}{Approvals}
+\cmp{h}{13.95}{-3.6}{3.0}{1.05}{\faChartBar}{S-08}{Metrics}
+\cmp{i}{3.95}{-5.55}{3.0}{1.05}{\faRobot}{S-09}{Agent Health}
+\cmp{j}{7.25}{-5.55}{3.0}{1.05}{\faGraduationCap}{S-10}{Learning Agent}
+\cmp{k}{10.55}{-5.55}{3.0}{1.05}{\faCheckDouble}{S-11}{Verification}
+\cmp{l}{13.95}{-5.55}{3.0}{1.05}{\faHeartbeat}{S-12}{Self-Healing}
+\cmp{m}{3.95}{-7.5}{3.0}{1.05}{\faUserLock}{S-15}{Account security}
+\cmp[human]{n}{10.55}{-7.5}{3.0}{1.05}{\faUsersCog}{S-13}{Users}
+\cmp[human]{o}{13.95}{-7.5}{3.0}{1.05}{\faClipboardList}{S-14}{Audit Log}
+\draw[flow] (e)--(f); \draw[flow] (g)--(f);
+\draw[trunkboth] (d.south)--(11.7,-2.75);
+\node[font=\dsmall,anchor=east] at (8.9,-7.5) {administrators only}; 
+\end{tikzpicture}

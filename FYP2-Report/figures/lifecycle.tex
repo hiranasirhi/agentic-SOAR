@@ -1,0 +1,45 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+\foreach \a/\b/\t/\c in {0.35/-2.95/COLLECT/pPlum,-3.05/-7.4/DETECT/pTeal,-7.5/-10.25/PLAN/pNavy,-10.35/-15.2/DECIDE AND ACT/pTeal,-15.3/-19.35/ASSURE AND LEARN/pGreen}{
+ \draw[draw=none,fill=\c!5] (0,\a) rectangle (16.45,\b); \fill[\c,rounded corners=2pt] (0,\a) rectangle (0.55,\b);
+ \node[rotate=90,text=white,font=\sffamily\bfseries\fontsize{7.5}{8}\selectfont] at (0.275,{(\a+\b)/2}) {\t};}
+\tikzset{b/.style={stp,text width=#1},side/.style={stp,text width=2.7cm,font=\dsmall}}
+\node[ext,term] (a) at (4.1,-0.35) {Activity on a monitored host};
+\node[ext,b=3.7cm] (w) at (12.4,-0.35) {\textbf{Wazuh} rule raises an alert};
+\node[svc,b=4.2cm] (p) at (8.2,-2.05) {\textbf{Poller} fetches new alerts\\every 2 seconds};
+\draw[flow] (a)--(w); \draw[flow] (w.south) |- (p.east);
+\node[dec,minimum width=4cm] (n) at (8.2,-3.95) {Valid and new?};
+\draw[flow] (p)--(n);
+\node[bad,side] (f) at (14.2,-3.95) {invalid: \texttt{failed-events}\\repeated or noise: dropped};
+\draw[flow] (n)-- node[lab,above=1pt,fill=none]{no} (f);
+\node[svc,b=5.6cm] (e) at (4.3,-5.55) {\textbf{Enrich}: asset importance,\\department, ATT\&CK hint};
+\draw[flow] (n.west) -| node[lab,pos=0.25,above=1pt,fill=none]{yes} (e.north);
+\node[svc,b=4.6cm] (d) at (10.6,-5.55) {\textbf{Detect}: technique, 15 min\\correlation, anomaly, severity};
+\draw[flow] (e)--(d);
+\node[dec,minimum width=3.4cm] (i) at (8.2,-6.85) {Incident?};
+\draw[flow] (d.south) |- (i.east);
+\node[plainb,side] (x) at (3.1,-6.85) {no: kept in the\\indexer for searches}; \draw[flow] (i)--(x);
+\node[brain,b=6.4cm] (m) at (8.2,-8.35) {\textbf{Orchestrator} retrieves similar incidents and false alarms};
+\draw[flow] (i)-- node[lab,right=1pt,fill=none]{yes: Kafka \texttt{incidents}} (m);
+\node[brain,side] (f1) at (3.1,-9.65) {\textbf{Fast path}\\severity 1 to 3}; \node[brain,side] (f2) at (8.2,-9.65) {\textbf{Validated policy}\\known pattern}; \node[brain,side] (f3) at (13.3,-9.65) {\textbf{Language model}\\everything else};
+\draw[flow] (m.west) -| (f1.north); \draw[flow] (m)--(f2); \draw[flow] (m.east) -| (f3.north);
+\node[bar,minimum width=11.2cm] (k1) at (8.2,-10.75) {};
+\foreach \n in {f1,f2,f3} \draw[flow] (\n.south)--(\n.south|-k1.north);
+\node[svc,b=3cm] (t) at (5.4,-11.6) {\textbf{Triage}}; \node[svc,b=3cm] (v) at (11.0,-11.6) {\textbf{Investigation}};
+\draw[flow] (t.north|-k1.south)--(t); \draw[flow] (v.north|-k1.south)--(v);
+\node[lab,fill=none] at (8.2,-11.6) {in parallel};
+\node[dec,minimum width=4.2cm] (s) at (8.2,-12.95) {Severity band?};
+\draw[flow] (t.south) |- ($(s.north)+(0,0.22)$) -- (s.north); \draw[flow,-] (v.south) |- ($(s.north)+(0,0.22)$);
+\node[plainb,side] (c1) at (3.1,-12.95) {1 to 5: close or\\monitor only}; \draw[flow] (s)--(c1);
+\node[human,side] (h) at (14.2,-12.95) {9 to 10: \textbf{analyst decides} (Figure~\ref{fig:approval})}; \draw[flow] (s)--(h);
+\node[svc,b=5.8cm] (r) at (8.2,-14.55) {\textbf{Response} and \textbf{containment} in parallel};
+\draw[flow] (s)-- node[lab,right=1pt,fill=none]{6 to 8} (r); \draw[flow] (h.south) |- node[lab,pos=0.72,above=1pt,fill=none]{approved} (r.east);
+\node[svc,b=3.7cm] (vv) at (12.4,-16.05) {\textbf{Verify} on the target\\at 0, 5 and 15 minutes};
+\node[svc,b=3.9cm] (nn) at (4.3,-16.05) {\textbf{Notify} and close};
+\draw[flow] (r.south) -- ++(0,-0.3) -| (vv.north); \draw[flow] (r.south) -- ++(0,-0.3) -| (nn.north);
+\draw[flow] (c1.west) -- (0.95,-12.95) |- (nn.west);
+\node[dec,minimum width=3.6cm] (g) at (12.4,-17.75) {In force?};
+\draw[flow] (vv)--(g);
+\draw[flow] (g.east) -- (15.55,-17.75) |- (vv.east); \node[lab,align=left] at (15.25,-16.9) {no: apply again\\once, then escalate};
+\node[human,term,text width=6.4cm] (l) at (4.3,-18.6) {\textbf{Learn}: metrics, memory, post-mortem, audit trail};
+\draw[flow] (nn)--(l); \draw[flow] (g.south) |- node[lab,pos=0.7,above=1pt,fill=none]{yes: first success ends MTTR} (l.east);
+\end{tikzpicture}

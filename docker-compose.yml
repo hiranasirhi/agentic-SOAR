@@ -54,6 +54,7 @@ x-agent: &agent
     <<: *app-env
   volumes:
     - ./secrets:/app/ssh:ro
+    - ./secrets/ad-ca:/app/ad-ca:ro      # optional Samba CA (AD_CA_CERT)
   depends_on:
     orchestrator:
       condition: service_healthy
@@ -232,6 +233,7 @@ services:
       - ./services/enricher/assets.json:/app/assets.json:ro
       - ./services/enricher/mitre_map.json:/app/mitre_map.json:ro
       - ./geoip:/app/geoip:ro          # optional GeoLite2-City.mmdb
+      - ./secrets/ad-ca:/app/ad-ca:ro  # optional Samba CA (AD_CA_CERT)
     depends_on:
       kafka-init:
         condition: service_completed_successfully
@@ -369,6 +371,7 @@ services:
       <<: *app-env
     volumes:
       - ./secrets:/app/ssh:ro
+      - ./secrets/ad-ca:/app/ad-ca:ro
     depends_on:
       redis:
         condition: service_healthy

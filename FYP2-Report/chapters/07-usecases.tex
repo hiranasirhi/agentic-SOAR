@@ -1,0 +1,31 @@
+% The template opens this chapter with a divider page, right aligned
+\clearpage
+\titleformat{\chapter}[display]{\raggedleft}{\vspace*{2.6in}\fontsize{30}{36}\selectfont Chapter \thechapter}{10pt}{\fontsize{30}{36}\selectfont}[{\vspace{8pt}\raggedleft\color{pAqua}\rule{0.22\linewidth}{1.6pt}}]
+\chapter{Use Case Analysis}
+\label{ch:usecases}
+\clearpage
+
+This chapter describes how people and automatic services use \ProjectName{}. The use cases were derived from the functions present in the source code and from the requirements in Chapter~\ref{ch:srs}. Two kinds of actor appear. Human actors are the SOC analyst, the administrator and the viewer. Automatic actors are the agents and services that start work without a person. For each use case, a first table explains why the function is needed and a second table describes its steps. A use case describes intended behaviour. Its verification status is given in Table~\ref{tab:trace}.
+
+\section{Use Case Model}
+Figure~\ref{fig:ucanalyst} shows the use cases started by people and Figure~\ref{fig:ucauto} those carried out automatically. In Figure~\ref{fig:ucanalyst} a line joins an actor to each function that the role may use: the viewer can only sign in and read, the analyst can also decide on actions and mark false alarms, and only the administrator manages users. In Figure~\ref{fig:ucauto} the service that starts each use case is on the left and the system it depends on is on the right.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/uc-human}
+\caption{Use case diagram: human actors}
+\label{fig:ucanalyst}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/uc-auto}
+\caption{Use case diagram: automated incident handling}
+\label{fig:ucauto}
+\end{figure}
+
+\FloatBarrier
+\section{Use Cases Description}
+\captionsetup{hypcap=false,skip=4pt}
+\renewcommand{\arraystretch}{1.0}
+\input{chapters/07a-descriptions}

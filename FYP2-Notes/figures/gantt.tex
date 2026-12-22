@@ -1,0 +1,39 @@
+% one unit = one month; month 0 = February 2026
+\begin{tikzpicture}[x=0.66cm,y=0.53cm]
+\foreach \m [count=\i from 0] in {F,M,A,M,J,J,A,S,O,N,D,J,F,M,A,M,J}
+  \node[font=\dsmall] at (\i+0.5,0.5) {\m};
+\node[font=\dfont\bfseries] at (5.5,1.3) {2026}; \node[font=\dfont\bfseries] at (14,1.3) {2027};
+\newcommand{\gbar}[5]{% row, start, end, style, label
+  \fill[#4,rounded corners=1pt] (#2,-#1+0.2) rectangle (#3,-#1+0.8);
+  \node[anchor=east,font=\dsmall] at (-0.15,-#1+0.5) {#5};}
+\foreach \r in {1,3,...,21} \fill[pFog] (0,-\r) rectangle (17,-\r-1);
+\foreach \r in {0,...,22} \draw[pLine!20] (0,-\r) -- (17,-\r);
+\foreach \c in {0,...,17} \draw[pLine!20] (\c,0) -- (\c,-22);
+\draw[pLine] (0,0) rectangle (17,-22); \draw[pLine] (11,0.0)--(11,1.6);
+\gbar{1}{0}{1}{pTeal}{Discussion, FYP selection}
+\gbar{2}{1}{2}{pTeal}{Supervisor selection}
+\gbar{3}{1}{3}{pTeal}{Registration, problem identification}
+\gbar{4}{2}{4}{pTeal}{Research and documentation}
+\gbar{5}{3}{4}{pTeal}{Submission, FYP-1 defence}
+\gbar{6}{4}{5}{pTeal}{Architecture and pipeline setup}
+\gbar{7}{5}{6}{pTeal}{Detection engine}
+\gbar{8}{5}{7}{pTeal}{Agentic core}
+\gbar{9}{5}{8}{pTeal}{Self-healing layer}
+\gbar{10}{7}{9}{pTeal}{Dashboard}
+\gbar{11}{9}{10}{pTeal}{FYP-2 defence}
+\gbar{12}{9}{11}{pTeal}{Evaluation}
+\gbar{13}{11}{13}{pTeal}{Report writing}
+\gbar{14}{12}{15}{pTeal}{Modifications}
+\gbar{15}{14}{16}{pTeal}{Testing}
+\gbar{16}{15}{16}{pTeal}{Finalisation}
+\gbar{17}{16}{17}{pTeal}{FYP-3 defence}
+\draw[pLine,thick] (-6.2,-17) -- (17,-17);
+\gbar{18}{5.55}{5.9}{pAmber}{Recorded: pipeline services}
+\gbar{19}{8.62}{8.72}{pAmber}{Recorded: detection, agents, orchestrator}
+\gbar{20}{10}{10.35}{pAmber}{Recorded: single host, dashboard, security}
+\gbar{21}{10}{10.72}{pAmber}{Recorded: tests, benchmark, lab incidents}
+\gbar{22}{10.68}{10.72}{pAmber}{Recorded: first draft of this report}
+\draw[pRed,thick,dashed] (10.7,0)--(10.7,-22.3) node[below,font=\dsmall,text=pRed]{22 Dec 2026};
+\fill[pTeal] (0.2,-23.3) rectangle (0.9,-22.8); \node[anchor=west,font=\dsmall] at (1,-23.05) {Planned (proposal)};
+\fill[pAmber] (0.2,-24.1) rectangle (0.9,-23.6); \node[anchor=west,font=\dsmall] at (1,-23.85) {Recorded in the repository or run logs};
+\end{tikzpicture}

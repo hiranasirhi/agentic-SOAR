@@ -29,11 +29,12 @@ VM_INVENTORY (JSON list), one entry per lab VM that the platform can act on:
 import ipaddress
 import os
 
-from shared.settings import env, env_bool, env_json
+from shared.settings import env, env_bool, env_int, env_json
 
 VM_SSH_USER = env("VM_SSH_USER", default="ubuntu")
 VM_SSH_KEY_PATH = env("VM_SSH_KEY_PATH", default="/app/ssh/id_ed25519")
 VM_SSH_PASSWORD = env("VM_SSH_PASSWORD", default="")
+SSH_CHECK_TIMEOUT = env_int("SSH_CHECK_TIMEOUT_SECONDS", default=2)
 
 
 def load_inventory() -> list:
@@ -140,7 +141,7 @@ def ufw_denies(ip: str, ufw_status: str) -> bool:
 _down_until = {}
 
 
-def ssh_reachable(vm: dict, timeout: float = 2.0, remember: float = 30.0) -> bool:
+def ssh_reachable(vm: dict, timeout: float = SSH_CHECK_TIMEOUT, remember: float = 30.0) -> bool:
     """Quick TCP check of the SSH port. A host that failed is remembered as
     down for `remember` seconds, so a batch of actions does not wait for the
     SSH timeout on it again and again."""

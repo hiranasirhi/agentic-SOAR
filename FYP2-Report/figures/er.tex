@@ -1,0 +1,38 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+\newcommand{\K}{{\color{pAmber}\faKey}\,}\newcommand{\F}{{\color{pTeal}\faLink}\,}\newcommand{\R}{{\color{pLine}\faLink}\,}
+% \ent{name}{x}{top y}{colour}{title}{rows}{width}
+\newcommand{\ent}[7]{\node[anchor=north,draw=#4,line width=0.6pt,rounded corners=2pt,rectangle split,rectangle split parts=2,rectangle split part fill={#4,white},align=left,text width=#7cm,inner sep=3.2pt,font=\dsmall] (#1) at (#2,#3)
+  {{\color{white}\ttfamily\bfseries\fontsize{7.5}{9}\selectfont #5}\nodepart{two}\raggedright #6};}
+\ent{inc}{8.2}{0}{pNavy}{incidents}{\renewcommand{\baselinestretch}{1.24}\selectfont\K id\\\K incident\_id \emph{unique}\\[2pt]source\_ip, destination\_ip\\hostname, username\\asset\_criticality\\rule\_id, rule\_description\\raw\_event \emph{JSON}\\[2pt]mitre\_technique\\mitre\_tactic\\severity\\[2pt]status\\assigned\_to\\false\_positive\\[2pt]plan\_source\\task\_plan\\reasoning\_summary\\[2pt]approval\_required\\approval\_status\\approval\_decided\_at\\[2pt]event\_time\\detected\_at\\dispatched\_at\\closed\_at\\learned\_at}{3.6}
+\ent{met}{2.05}{0}{pTeal}{metrics}{\K id \enspace \F incident\_id\\mttd\_seconds, mttr\_seconds\\mttr\_verified, planner}{3.8}
+\ent{apr}{2.05}{-2.2}{pTeal}{approval\_requests}{\K approval\_id \enspace \F incident\_id\\action\_parameters, action\_hash\\status, analyst\_id, expires\_at}{3.8}
+\ent{dec}{2.05}{-4.4}{pLine}{decision\_logs}{\K id \enspace \R incident\_id\\planner, severity, task\_plan}{3.8}
+\ent{act}{2.05}{-6.25}{pLine}{agent\_actions}{\K id \enspace \R incident\_id\\agent\_name, action, success}{3.8}
+\ent{tim}{2.05}{-8.1}{pLine}{incident\_timings}{\K incident\_id, stage\\ts, detail}{3.8}
+\ent{exp}{14.35}{0}{pLine}{expected\_state}{\K id \enspace \R incident\_id\\check\_type, target, first\_ok\_at\\reapply\_count, escalated}{3.8}
+\ent{lev}{14.35}{-2.2}{pLine}{learning\_events}{\K id \enspace \R incident\_id\\stage, status, duration\_ms}{3.8}
+\ent{pmo}{14.35}{-4.05}{pLine}{postmortems}{\K id \enspace \R incident\_id \emph{unique}\\report}{3.8}
+\ent{nev}{14.35}{-5.9}{pLine}{notification\_events}{\K id \enspace \R incident\_id\\slack\_status, thehive\_status}{3.8}
+\ent{thc}{14.35}{-7.75}{pLine}{thehive\_cases}{\K incident\_id\\case\_id, case\_url}{3.8}
+\tikzset{many/.tip={Straight Barb[reversed,length=1.7mm,width=2.6mm]},one/.tip={Bar[width=2.4mm]}}
+\tikzset{fk/.style={draw=pTeal,line width=1pt},lk/.style={draw=pLine,line width=0.7pt,dash pattern=on 3pt off 2pt}}
+\newcommand{\rel}[4][lk]{\draw[#1,shorten >=0.5pt,shorten <=1.5pt] (#2)--(#2-|inc.#3) node[lab,pos=0.28]{#4} node[lab,pos=0.82]{1};}
+\foreach \n/\c in {dec/0..n,act/0..n,tim/0..n}{\draw[lk,many-one] (\n.east)-- node[lab,pos=0.33]{\c} (\n.east-|inc.west);}
+\draw[fk,one-one] (met.east)-- node[lab,pos=0.33]{0..1} (met.east-|inc.west); \draw[fk,many-one] (apr.east)-- node[lab,pos=0.33]{0..n} (apr.east-|inc.west);
+\foreach \n in {exp,lev,nev} \draw[lk,many-one] (\n.west)-- node[lab,pos=0.33]{0..n} (\n.west-|inc.east);
+\foreach \n in {pmo,thc} \draw[lk,one-one] (\n.west)-- node[lab,pos=0.33]{0..1} (\n.west-|inc.east);
+% accounts
+\draw[band] (0,-10.55) rectangle (16.4,-12.75); \node[ztitle,anchor=north west] at (0.1,-10.6) {ACCOUNTS AND AUDIT};
+\ent{usr}{2.05}{-11.15}{pGreen}{dashboard\_users}{\K id \enspace \K username \emph{unique}\\password\_hash, role, status}{3.5}
+\ent{ses}{6.2}{-11.15}{pGreen}{user\_sessions}{\K session\_id \enspace \R username\\expires\_at, revoked\_at}{3.3}
+\ent{mfa}{10.2}{-11.15}{pGreen}{user\_mfa}{\K username\\secret\_enc, enabled}{3.1}
+\ent{aud}{14.3}{-11.15}{pGreen}{audit\_log}{\K id \enspace \R actor\\action, target, outcome}{3.3}
+\draw[lk,one-many] (usr.east)--(usr.east-|ses.west);
+% legend
+\begin{scope}[shift={(0.1,-13.2)},font=\dsmall]
+\node[anchor=west,font=\dsmall] at (0,0) {{\color{pAmber}\faKey} key};
+\draw[fk] (1.5,0)--(2.4,0); \node[anchor=west,font=\dsmall] at (2.45,0) {enforced foreign key};
+\draw[lk] (5.6,0)--(6.5,0); \node[anchor=west,font=\dsmall] at (6.55,0) {link kept by the application};
+\draw[lk,many-one] (10.5,0)--(11.4,0); \node[anchor=west,font=\dsmall] at (11.45,0) {many to one};
+\end{scope}
+\end{tikzpicture}

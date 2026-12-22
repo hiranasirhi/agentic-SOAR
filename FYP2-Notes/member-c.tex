@@ -1,0 +1,315 @@
+\newcommand{\MemberTitle}{Member C: Act \& Present}
+\input{style}
+\begin{document}
+\titleblock{You own the hands and the face of PROTEGO: the agents that investigate and act on real machines, and the dashboard where people see and control what happens.}{%
+\textbf{Your story for the panel.} ``A plan is worth nothing until someone carries it out safely and shows the result clearly. My agents do the work, refuse what could cause harm, and report failures as failures. My dashboard shows only what was really recorded.''}
+
+\tableofcontents
+
+\section{How much you need to know}
+Three levels are used in these notes.
+\begin{itemize}
+\item \lvE{} Explain it from memory, draw it, and defend why it was built this way. Expect follow-up questions.
+\item \lvU{} Describe how it works in a few sentences. You may look up exact values.
+\item \lvA{} Say in one sentence what it is and which member owns it.
+\end{itemize}
+\begin{tablesize}
+\begin{longtable}{|L{0.28}|C{0.18}|L{0.54}|}
+\hline\headrow\thead{Topic}&\thead{Level}&\thead{You are ready when you can\ldots}\\\hline\endhead
+How agents get and return work&\lvE&Draw the exchange and say why agents ask instead of being told\\\hline
+Five agents: role, input, output&\lvE&Give each one in two sentences\\\hline
+Threat intelligence confidence&\lvE&Calculate one, and explain why ``unknown'' is not zero\\\hline
+Four response actions&\lvE&Say what each changes on the machine, and which are proven\\\hline
+Safe execution&\lvE&List what the platform refuses to do\\\hline
+Containment problem&\lvE&Explain openly why no task has completed\\\hline
+Dashboard pages&\lvE&Demonstrate every main page without searching\\\hline
+Integration status&\lvE&State the status of all external systems without mistakes\\\hline
+Dashboard API, PDF report, charts&\lvU&Explain where the numbers come from\\\hline
+TheHive, MISP, VirusTotal, Slack&\lvU&Say what each is and what we exchange\\\hline
+Requirements and use cases&\lvE&Explain any requirement or use case the panel points to\\\hline
+Tests&\lvU&Say what is tested and what tests cannot show\\\hline
+Detection, verification (Member A)&\lvA&Say who raises the incident and who checks your change\\\hline
+Planning, approval (Member B)&\lvA&Say who decided on the action you carry out\\*\lastline
+\end{longtable}
+\end{tablesize}
+
+\input{common}
+
+\section{How the agents work together \lvE}
+\fitfig{agents}{The orchestrator hands out work, and the agents report back}
+\subsection{The shared agent base}
+All five of your agents are built on one class, so they behave the same way:
+\begin{enumerate}
+\item send a \textbf{heartbeat} every 10 seconds (it expires after 30);
+\item \textbf{ask} the orchestrator for a task, and stay on the line for up to 25 seconds if there is none;
+\item \textbf{mark} the task as taken in Redis, so that it can be returned if the agent fails;
+\item check the \textbf{approval} again if one was needed;
+\item do the work and \textbf{report} in one fixed format;
+\item if something was changed, record the \textbf{expected state} for verification.
+\end{enumerate}
+\textbf{Agents never call each other.} They only talk to the orchestrator. It releases a task when the tasks it depends on are finished: triage and investigation first, at the same time, then response and containment, then notification.
+\begin{say}
+Our agents ask for work and are not sent work. If an agent crashes and comes back, it simply asks again. Nobody has to know its address or whether it is awake.
+\end{say}
+\files{\path{services/agents/agents/base_agent.py}}
+
+\fitfig[tbp]{sequence}{The same incident as messages over time}
+
+\section{The five agents \lvE}
+\subsection{Triage agent}
+\begin{itemize}
+\item Recalculates severity with the \textbf{same formula} as detection, and chooses the band (close, monitor, respond, ask).
+\item Estimates the \textbf{blast radius}, meaning how many systems could be affected, by fixed rules: high (4) for lateral movement or several stages, medium (2) for an important machine, low (1) otherwise.
+\item Estimates the chance of a false alarm from similar past cases.
+\item May \textbf{add} an approval requirement, but never remove one.
+\item Uses no language model, so it is fast and repeatable.
+\end{itemize}
+
+\subsection{Investigation agent}
+It asks three sources at the same time, with a limit of 20 seconds:
+\begin{tablesize}
+\begin{longtable}{|L{0.23}|L{0.77}|}
+\hline\headrow\thead{Source}&\thead{What it gives}\\\hline\endhead
+VirusTotal&How many security vendors call the address harmful. Public addresses only. Answers are kept for 24 hours, and calls are 15 seconds apart because the free service allows four a minute\\\hline
+MISP&How many shared threat reports mention it: 5 or more is high, 2 medium, 1 low\\\hline
+Event search&Everything from this source in the last 24 hours, as a timeline\\*\lastline
+\end{longtable}
+\end{tablesize}
+It also looks for \textbf{lateral movement}: the same user on more than one machine.
+
+\textbf{The confidence value:}
+\[ \text{confidence}=0.6\times\text{VirusTotal ratio}+0.4\times\frac{\text{MISP level}}{3} \]
+with MISP level 0 to 3. From 0.7 the address counts as malicious, from 0.4 as suspicious.
+
+\textbf{Example.} Half of the VirusTotal vendors call it harmful, and MISP is high: $0.6\times0.5+0.4\times1=0.70$, so it is malicious.
+
+\textbf{Unknown is not zero.} If no source answers, the result is ``unknown'' and the advice is to escalate. Treating it as zero would tell the analyst that the address is clean when in truth nobody was asked.
+\begin{careful}
+In all 126 investigations, 104 had no answer from threat intelligence and 22 had a confidence of zero. Test addresses are private or reserved, so nobody has reported them. \textbf{Threat intelligence has not yet influenced a decision.}
+\end{careful}
+
+\subsection{Response agent}
+Acts on the \textbf{victim} machine. Learn this table well:
+\begin{tablesize}
+\begin{longtable}{|L{0.16}|L{0.50}|L{0.34}|}
+\hline\headrow\thead{Action}&\thead{How}&\thead{Status}\\\hline\endhead
+Block address&Adds a deny rule at the top of the UFW firewall over SSH (Linux)&\textbf{Verified} on the simulated Linux machine\\\hline
+Isolate host&Wazuh Active Response, through the Wazuh API&Code and tests only; Wazuh API login not configured\\\hline
+Disable account&Sets the ``disabled'' bit of the Active Directory account, or locks the local Linux account. Needs a confidence of at least 0.5&Code and tests only\\\hline
+Stop process&Ends the process on Linux or Windows&Code and tests only\\*\lastline
+\end{longtable}
+\end{tablesize}
+After each action the agent looks whether it worked. Member A's verification then checks independently. An action refused by a safety rule is reported as \textbf{skipped}, not as failed. Because threat intelligence has never given a confidence of 0.5, this rule would so far have refused every account action. That is the rule working as intended. Record so far: 37 tasks completed, 10 failed, 83 not run (approval missing or a safety rule applied).
+
+\subsection{Containment agent}
+Blocks the attacker on \textbf{every} managed Linux firewall at the same time, so that the attacker cannot move on to the next machine. It tries again once, and succeeds only if \textbf{all} machines confirm.
+\begin{careful}
+\textbf{No containment task has completed.} 34 failed and 90 were not run. The records show why: in 31 of the 34, the real Linux machine could not be reached. In 25 of these, the simulated Linux machine \emph{did} apply the block, so one of two firewalls confirmed, and the task needs both. Network-wide blocking is therefore not demonstrated. The next step is to repair the connection and repeat the test.
+\end{careful}
+
+\subsection{Notification agent}
+\begin{itemize}
+\item Every message is first \textbf{stored in PostgreSQL} and delivered from there (an outbox). If Slack is down, the message waits and nothing is lost.
+\item \textbf{TheHive} gets one case for each confirmed incident, with updates. \textbf{Slack} gets a short message. Old Slack messages (more than 6 hours) are dropped, because they would only confuse.
+\item The language model writes the analyst report in the background, so that it never delays a response.
+\item Known secrets are removed from outgoing text.
+\end{itemize}
+Record: 52 Slack messages accepted. TheHive was never reached, and 729 updates are waiting.
+
+\fitfig{outcomes}{What became of the tasks of each agent}
+\textbf{How to read the chart of task outcomes:} ``not run'' is mostly a \emph{good} sign, because the platform refused to act without permission. ``Failed'' is a real weakness.
+
+\files{all agents in \path{services/agents/agents/}}
+
+\section{Safe execution on machines \lvE}
+\subsection{What the platform refuses}
+\begin{itemize}
+\item Machines that are not in the \textbf{inventory}.
+\item Blocking its own addresses, protected addresses, managed machines, and loopback or invalid addresses.
+\item Blocking \textbf{private} addresses, unless a setting for the isolated laboratory is switched on. Without that setting the laboratory attacker could not be blocked at all, because it has a private address.
+\item Disabling protected accounts, such as administrators, or any account when the confidence is unknown or below 0.5.
+\item Stopping system or security processes.
+\item Names with unusual characters. An attacker could otherwise hide a second command in a process name.
+\end{itemize}
+
+\subsection{How it connects}
+\begin{itemize}
+\item \textbf{Linux:} SSH with a response account that has limited administrator rights.
+\item \textbf{Active Directory:} LDAP encrypted by StartTLS or LDAPS. Search text is escaped, so that a user name cannot change the query. Our test server is Samba, which speaks the same protocol.
+\item \textbf{Disabling an account} means setting one bit (value 2) in the field \code{userAccountControl}. It can be reversed and deletes nothing.
+\end{itemize}
+\files{\path{shared/lab.py}, \path{shared/ad.py}, \path{shared/action_policy.py}}
+
+\section{Status of the integrations \lvE}
+\begin{tablesize}
+\begin{longtable}{|L{0.19}|L{0.38}|L{0.43}|}
+\hline\headrow\thead{System}&\thead{What it is for}&\thead{What you may claim}\\\hline\endhead
+Wazuh indexer&Source of the alerts&\textbf{Verified}: login works and live alerts arrive\\\hline
+MISP&Shared threat reports&Login succeeded; has not influenced a decision\\\hline
+VirusTotal&Reputation of an address&A lookup succeeded; has not influenced a decision\\\hline
+Active Directory&Department of a user, disabling accounts&Encrypted connection made; login not tested, no account disabled\\\hline
+Slack&Messages to analysts&52 messages accepted\\\hline
+TheHive&Case management&Code ready for versions 4 and 5; never reached\\\hline
+Wazuh API&Isolating a host&Code ready; login not configured\\\hline
+Windows machine&Windows responses&Sends alerts; no response verified\\*\lastline
+\end{longtable}
+\end{tablesize}
+\begin{careful}
+On the dashboard, ``Set up'' means only that a key is present. It does not mean that the connection works. The connections also change from hour to hour, so look at the System page on the morning of the panel.
+\end{careful}
+
+\section{The dashboard \lvE}
+\subsection{How it is built \lvU}
+The browser runs a \textbf{React 19} application. A \textbf{FastAPI} backend reads PostgreSQL and Redis and answers in JSON. Pages refresh every \textbf{10 seconds}. Decisions on approvals are passed to the orchestrator with the analyst's signed session, so the dashboard cannot approve anything by itself. The charts are drawn by our own SVG code. There is a dark theme (standard) and a light theme.
+
+\textbf{Live alerts} are read directly from Kafka. They are for viewing and do not disturb the pipeline.
+
+\textbf{No invented data.} If a value was not recorded, the page says so.
+
+\subsection{Pages to know by heart}
+\begin{tablesize}
+\begin{longtable}{|L{0.23}|L{0.77}|}
+\hline\headrow\thead{Page}&\thead{What to say about it}\\\hline\endhead
+Overview&Is the platform healthy, is anything waiting, what are the agents doing?\\\hline
+Incidents&The queue with search and filters. ``Timed out'' means that an approval expired\\\hline
+Incident detail&The most important page: facts, findings, reason for the plan, result of each task, timeline, checks, PDF report\\\hline
+Approvals&Exact action, target, reason. Analysts and administrators decide, and viewers only read\\\hline
+Metrics&Response times and trends. The averages include old and baseline runs, so they differ from the report\\\hline
+Agent Health&Heartbeat, current work and errors of the six agents\\\hline
+Learning Agent&Memory and learning steps (logic by Member B)\\\hline
+Verification&Checks on changed machines (service by Member A)\\\hline
+Self-Healing \& System&Services, connections, backups, restarts\\\hline
+Users, Audit Log&Administrators only\\*\lastline
+\end{longtable}
+\end{tablesize}
+\fitfig{navigation}{Movement between the screens}
+
+\subsection{PDF report \lvU}
+One click produces a report of an incident: summary, detection, host, indicators, investigation, plan, actions, verification, approval, notification, lessons and timeline. It uses only stored facts and prints ``Not recorded'' for missing ones.
+\files{\path{services/dashboard_api/main.py}, \path{report.py} in the same folder, \path{services/dashboard_api/frontend/src/}}
+
+\section{Tests \lvU}
+\begin{tablesize}
+\begin{longtable}{|L{0.30}|L{0.36}|L{0.34}|}
+\hline\headrow\thead{Suite}&\thead{Result}&\thead{Remark}\\\hline\endhead
+Backend, complete run, 21 Dec&253 passed, 1 skipped&With test database\\\hline
+Backend, 22 Dec&216 passed, 42 skipped&Skipped tests need a database or Linux\\\hline
+Frontend, latest&41 passed&The report states 35, from before the light theme was added\\*\lastline
+\end{longtable}
+\end{tablesize}
+The tests cover planning, approvals, safety rules, sign-in, self-healing, Active Directory, TheHive, notifications and prompt injection. They also run automatically for proposed changes.
+
+\textbf{What tests cannot show.} Many use stand-ins for external systems. A passed test proves that the logic is right, not that a real Windows machine was isolated.
+
+\section{Your report chapters \lvE}
+\subsection{Software requirements}
+\begin{tablesize}
+\begin{longtable}{|C{0.10}|L{0.37}|L{0.53}|}
+\hline\headrow\thead{No.}&\thead{System feature}&\thead{One requirement to remember}\\\hline\endhead
+SF1&Alert ingestion&Continue from the last position after a restart\\\hline
+SF2&Enrichment and detection&Map events to MITRE ATT\&CK\\\hline
+SF3&Planning&Enforce severity and approval rules on every plan\\\hline
+SF4&Investigation&Calculate confidence from the sources that answered\\\hline
+SF5&Response and containment&Check protection rules before every action\\\hline
+SF6&Human approval&Refuse an action that differs from the approved one\\\hline
+SF7&Verification&Check the real target, not the report of the agent\\\hline
+SF8&Self-healing&Restart a failed part and measure the time\\\hline
+SF9&Learning&Lower severity by 2 for a known false alarm\\\hline
+SF10&Notification&One case for each confirmed incident\\\hline
+SF11&Dashboard and access&Three roles, two-step verification, PDF report\\*\lastline
+\end{longtable}
+\end{tablesize}
+\begin{itemize}
+\item \textbf{Functional} requirements say what the system does (REQ-SF\emph{x}-\emph{y}). \textbf{Non-functional} ones say how well (REQ-NF): performance, safety, security, usability, reliability, maintenance, portability, efficiency. \textbf{Domain} requirements come from the security field (REQ-DR).
+\item Three users: \textbf{viewer}, \textbf{SOC analyst}, \textbf{administrator}.
+\item There are 15 screens, S-01 to S-15.
+\item A requirement states what the system \emph{shall} do. Whether it is met is shown in the progress table of the Experiments chapter. If a panel member points to a requirement that is not met, open that table.
+\end{itemize}
+
+\subsection{Use cases}
+\fitfig{uc-human}{Use cases started by people}
+There are two kinds of actor: people (analyst, administrator, viewer) and automatic services. Each description has two tables. The first says why the function exists. The second gives actor, preconditions, basic flow, alternate flows and result.
+
+\textbf{Be able to tell these three without notes:}
+\begin{itemize}
+\item \textbf{UC-04 Respond automatically.} Severity 6--8, triage and investigation finished. Receive the task, check protection rules, act, record the expected state. \emph{Alternate:} protected target, so skipped; unreachable, so failed.
+\item \textbf{UC-05 Approve or reject.} The analyst opens the request, sees action and evidence, and decides. The system checks session, role and hash. \emph{Alternate:} rejected with a reason; time limit passed; already decided by someone else.
+\item \textbf{UC-06 Verify a response.} Check the target at 0, 5 and 15 minutes. \emph{Alternate:} change missing, so apply again once, then escalate; unreachable, so unknown.
+\end{itemize}
+
+\section{Presenting your part}
+\subsection{What to show}
+\begin{enumerate}
+\item \textbf{Overview}: health and agents (20 seconds).
+\item \textbf{A verified SSH brute force incident}: go down the page from facts to findings, plan, action and the three checks. Point to the containment failure yourself.
+\item \textbf{PDF report}: one click.
+\item \textbf{Agent Health and System}: real status, also of connections that do not work.
+\item \textbf{Light and dark theme}, if time allows.
+\end{enumerate}
+You can create fresh incidents with the replay benchmark on the simulated Linux machine. It adds synthetic incidents to the records, so do it before the panel and rehearse it:
+\begin{center}\code{docker compose -{}-profile tools run -{}-rm bench -{}-fixtures lab -{}-linux-host linux-sim -{}-label demo}\end{center}
+Sign in before you start, and hide passwords and private addresses. Keep screenshots or a recording as a spare.
+
+\subsection{Speaking script}
+About four minutes. Use your own words and shorten it to your slot.
+
+\script{1. Opening}{20 s}{``The plan is ready and permitted. My agents now carry it out, and the dashboard shows it to the analyst.''}
+\script{2. Agents}{60 s}{``Each agent has one job. Triage confirms how serious the incident is. Investigation checks the source address and rebuilds the last 24 hours. Response acts on the attacked machine, containment on all firewalls, and notification informs people. They never call each other. They ask the orchestrator for work, so a restarted agent simply continues.''}
+\script{3. Safety}{40 s}{``Before every action the agent checks what it must not touch: our own machines, administrator accounts, security processes. If a rule forbids the action, it is skipped and recorded.''}
+\script{4. Demonstration}{70 s}{``This is a replayed SSH brute force attack with severity 8. Here are the facts, the findings and the plan. The response agent blocked the address, and verification found the block in the firewall at 0, 5 and 15 minutes. You also see a failure: one of the firewalls could not be reached, so containment is marked as failed. We show this openly, and fixing it is on our list. With one click we get the full report as a PDF.''}
+\script{5. Limits and close}{50 s}{``Blocking an address on Linux is proven on a simulated machine. Windows, isolation and account actions are built and tested in code, but not yet verified on real machines. Our next step is the live campaign. PROTEGO already detects, decides, acts, checks and learns in one system, and it tells the truth about what worked. Thank you. We welcome your questions.''}
+
+\section{Questions the panel may ask you}
+\qa{Why six agents and not one program?}{Each has its own tools and risks. Investigation can only read. Response can change machines. If one fails, the others continue, and each can be restarted alone. The sixth is the learning agent, which Member B presents.}
+\qa{Are they really agents if triage uses only rules?}{An agent here is an independent service with a role, its own tools and its own work loop. It uses the language model only where words must be weighed or written. For a severity calculation, rules are better because they are repeatable.}
+\qa{Containment failed every time. Why is it in the project?}{Its success rule is strict: every managed firewall must confirm. In 31 of the 34 failures the real Linux machine was unreachable, and in 25 of those the other firewall did block the address. We could have counted that as a partial success, but it would hide a gap that an attacker could use.}
+\qa{Did you isolate or disable anything on a real machine?}{No. The code and its tests exist. The Wazuh API login, the directory login and remote access to Windows were not available. We do not claim these as results.}
+\qa{What if you block a legitimate user?}{Protected addresses are refused, risky cases need approval, and the block can be removed by deleting one rule. There is no automatic unblocking after a set time. That would be a useful addition.}
+\qa{Why 0.6 and 0.4 in the confidence formula?}{It is our design choice. VirusTotal combines many vendors, so it weighs more. The values have not been tuned with data, because we have too few real answers.}
+\qa{How are passwords for the machines protected?}{They are in a configuration file outside version control, and are removed from logs and messages. A secrets vault would be better for production.}
+\qa{Why not use Grafana or a ready dashboard?}{Those show measurements. We need decisions: approving an exact action, following one incident, reading the reasons. That needs our own interface.}
+\qa{Why refresh every 10 seconds and not immediately?}{Polling is simple and recovers by itself after a lost connection. For approvals with a 15-minute limit, ten seconds make no difference.}
+\qa{The metrics page shows 0\% false positives. Is that true?}{It means that no analyst has marked an incident as false. It is missing feedback, not proof of accuracy.}
+\qa{Which requirements are not met?}{MTTD has not been measured. Containment on all firewalls has not succeeded. Host isolation, account and process actions and the Windows responses are not verified. TheHive has never received a case. All of these are marked in our progress table.}
+
+\section{Working with the others}
+\begin{tablesize}
+\begin{longtable}{|L{0.19}|L{0.44}|L{0.37}|}
+\hline\headrow\thead{Between}&\thead{What passes}&\thead{Pass this question on when\ldots}\\\hline\endhead
+B $\rightarrow$ you&Tasks and approved parameters&it is about why an action was chosen\\\hline
+You $\rightarrow$ B&Findings, results and analyst decisions from the dashboard&it is about memory or learning\\\hline
+You $\rightarrow$ A&The expected state after each change&it is about the 0, 5 and 15 minute checks or MTTR\\\hline
+A $\rightarrow$ you&Searchable events; sign-in and roles for the dashboard&it is about two-step verification or detection\\*\lastline
+\end{longtable}
+\end{tablesize}
+To pass a question on, answer in one sentence and then say: ``Member A built this and can give you the details.'' Never answer with only ``that is not my part''.
+
+\needspace{.62\textheight}
+\section{One-page summary}
+\begin{tablesize}
+\begin{longtable}{|L{0.24}|L{0.76}|}
+\hline\headrow\thead{Topic}&\thead{Remember}\\\hline\endhead
+Order of agents&Triage and investigation together $\rightarrow$ response and containment $\rightarrow$ notification\\\hline
+Agent loop&Heartbeat, ask, mark, check approval, act, report, record expected state\\\hline
+Confidence&$0.6\times$ VirusTotal $+\ 0.4\times$ MISP; 0.7 malicious, 0.4 suspicious; no answer = unknown\\\hline
+Actions&Block address (verified), isolate host, disable account, stop process (not verified)\\\hline
+Response record&37 completed, 10 failed, 83 not run\\\hline
+Containment record&0 completed, 34 failed (31: real Linux machine unreachable), 90 not run\\\hline
+Integrations&Wazuh indexer verified; Slack 52 messages; TheHive never reached\\\hline
+Dashboard&React and FastAPI, refresh 10 s, recorded data only, PDF report\\\hline
+Tests&Backend 253 passed (complete run), frontend 41 passed\\\hline
+Requirements&11 features, 15 screens, 3 user classes\\*\lastline
+\end{longtable}
+\end{tablesize}
+\textbf{Before the panel, I can:}
+\begin{itemize}
+\chk{give the one-minute project summary without notes;}
+\chk{describe each agent in two sentences;}
+\chk{calculate a confidence value;}
+\chk{say for each action how it works and whether it is proven;}
+\chk{explain the containment failure calmly;}
+\chk{show an incident from top to bottom without searching;}
+\chk{state the status of all external systems, checked this morning;}
+\chk{tell UC-04, UC-05 and UC-06 from memory.}
+\end{itemize}
+\end{document}

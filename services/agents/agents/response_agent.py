@@ -39,7 +39,7 @@ import urllib3
 from dotenv import load_dotenv
 
 from agents.base_agent import BaseAgent
-from shared import settings
+from shared import ad, settings
 from shared.action_policy import account_policy, process_policy
 from shared.constants import AGENT_RESPONSE
 from shared.lab import block_policy, find_vm, load_inventory, ssh_exec, ssh_reachable, ufw_denies
@@ -69,10 +69,6 @@ class ResponseAgent(BaseAgent):
 
         # Samba AD
         self.ad_server = settings.env("AD_SERVER", default="")
-        self.ad_user = settings.env("AD_BIND_USER", "AD_USER", default="")
-        self.ad_pass = settings.env("AD_BIND_PASS", "AD_PASS", default="")
-        self.ad_base_dn = settings.env("AD_BASE_DN", default="dc=lab,dc=local")
-        self.ad_use_ssl = settings.env_bool("AD_USE_SSL", default=False)
 
         print(f"[{AGENT_RESPONSE}] VM inventory: {[vm['name'] for vm in self.inventory] or 'EMPTY'}")
         print(f"[{AGENT_RESPONSE}] Wazuh API: {self.wazuh_url or 'NOT configured'}")
@@ -204,26 +200,23 @@ class ResponseAgent(BaseAgent):
                         username=username)
 
     def _disable_ad_account(self, username: str) -> dict:
-        from ldap3 import ALL, MODIFY_REPLACE, Connection, Server
-        from ldap3.utils.conv import escape_filter_chars
+        from ldap3 import MODIFY_REPLACE
 
         conn = None
         try:
-            server = Server(self.ad_server, use_ssl=self.ad_use_ssl, get_info=ALL, connect_timeout=5)
-            conn = Connection(server, user=self.ad_user, password=self.ad_pass,
-                              auto_bind=True, receive_timeout=10)
-            flt = f"(sAMAccountName={escape_filter_chars(username)})"
-            conn.search(self.ad_base_dn, flt, attributes=["userAccountControl", "distinguishedName"])
+            conn = ad.connect()
+            flt = ad.user_filter(username)
+            conn.search(ad.base_dn(), flt, attributes=["userAccountControl", "distinguishedName"])
             if not conn.entries:
                 return {"action": "disable_account", "success": False, "username": username,
                         "error": f"user {username} not found in AD"}
             user_dn = conn.entries[0].distinguishedName.value
             new_uac = int(conn.entries[0].userAccountControl.value) | 0x0002
-            conn.modify(user_dn, {"userAccountControl": [(MODIFY_REPLACE, [new_uac])]})
+            conn.modify(user_dn, {"userAccountControl": [(MODIFY_REPLACE, [str(new_uac)])]})
             if conn.result.get("result") != 0:
                 return {"action": "disable_account", "success": False, "username": username,
                         "error": f"LDAP modify failed: {conn.result.get('description')}"}
-            conn.search(self.ad_base_dn, flt, attributes=["userAccountControl"])
+            conn.search(ad.base_dn(), flt, attributes=["userAccountControl"])
             disabled = bool(int(conn.entries[0].userAccountControl.value) & 0x0002)
             return {"action": "disable_account", "success": disabled, "username": username,
                     "scope": "ad", "user_dn": user_dn, "verified_disabled": disabled}

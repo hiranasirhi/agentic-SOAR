@@ -125,3 +125,22 @@ def test_chroma_restore_and_query(tmp_path):
     assert v["incidents"] == {"count": 2, "query_ok": True}
     with pytest.raises(SystemExit):
         chroma_backup.restore(p, target)     # never into a non-empty directory
+
+
+def test_chroma_export_waits_for_the_orchestrator(backup, monkeypatch):
+    import requests
+    answers = [requests.exceptions.ConnectionError("starting"), "stream"]
+
+    def get(*a, **kw):
+        x = answers.pop(0)
+        if isinstance(x, Exception):
+            raise x
+        return x
+
+    monkeypatch.setattr(backup.requests, "get", get)
+    monkeypatch.setattr(backup.time, "sleep", lambda s: None)
+    assert backup.open_chroma("t") == "stream"
+    monkeypatch.setattr(backup, "CHROMA_WAIT", 0)
+    answers.append(requests.exceptions.ConnectionError("down"))
+    with pytest.raises(requests.exceptions.ConnectionError):
+        backup.open_chroma("t")

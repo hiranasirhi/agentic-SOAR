@@ -1,0 +1,83 @@
+\chapter{Introduction}
+\label{ch:introduction}
+
+A Security Operations Centre (SOC) watches an organisation's systems for attacks and responds to them. Its analysts work with a stream of alerts that is larger than they can investigate, and with too few colleagues to share it. The global shortage of cybersecurity professionals was estimated at 4.8 million in 2024~\cite{isc2024}, and the average cost of a data breach reached USD 4.45 million in 2023~\cite{ibm2023}. Security Orchestration, Automation and Response (SOAR) platforms were introduced to relieve this pressure by collecting alerts, coordinating tools and automating routine responses~\cite{gartner2017,islam2019}. In practice most of this automation follows static playbooks. This report describes \ProjectName{}, a SOAR platform in which cooperating software agents reason about each incident, act on it, check that the action really worked, and repair the platform itself when one of its parts fails. This chapter states the goals, scope and background of the project. The later chapters present its method, data, experiments, business case, requirements and use cases.
+
+\section{Goals and Objectives}
+\label{sec:objectives}
+
+The objectives below are those of the approved proposal and have not been changed. Their status is assessed in Section~\ref{sec:progress}.
+
+\textbf{Primary objective.} To design, implement, and evaluate a self-healing Agentic SOAR platform capable of performing intelligent threat detection, contextual incident analysis, and automated response orchestration across Windows and Linux environments using LLM-driven reasoning and MITRE ATT\&CK-based correlation.
+
+\needspace{1.2in}
+\textbf{Specific objectives:}
+\begin{enumerate}
+  \item To develop a self-healing Agentic SOAR platform with a layered microservices architecture that combines MITRE ATT\&CK correlation~\cite{attack}, anomaly detection, specialist agents and verification of every response.
+  \item To build an incident memory on ChromaDB~\cite{chromadb} that stores behavioural descriptions of incidents as embeddings and supports contextual reasoning and the suppression of false positives.
+  \item To evaluate the platform with live attack simulations and Atomic Red Team tests~\cite{atomic} on Windows and Linux, measuring Mean Time to Detect (MTTD), Mean Time to Respond (MTTR), detection accuracy and response effectiveness.
+\end{enumerate}
+
+The proposal also set measurable targets. They are listed in Table~\ref{tab:targets}. These are \emph{targets}; the results actually measured are reported in Chapter~\ref{ch:experiments}.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.34}|L{0.24}|L{0.42}|}
+\caption{Evaluation targets set in the proposal}\label{tab:targets}\\
+\hline\headrow \thead{Measure} & \thead{Proposed target} & \thead{Definition}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Measure} & \thead{Proposed target} & \thead{Definition}\\\hline\endhead
+MTTD & below 60 seconds & From the execution of the attack to the incident being published\\\hline
+MTTR (severity 1 to 8) & below 8 minutes & From the creation of the incident to the first response confirmed in the environment\\\hline
+Detection precision & above 0.85 & Correct incidents divided by all incidents raised\\\hline
+Detection recall & every scenario detected & Twelve attack scenarios, six on Linux and six on Windows\\\hline
+Self-healing recovery & below 60 seconds & From the failure of a component to its confirmed recovery\\\hline
+Pipeline latency & below 15 seconds & From the alert entering the pipeline to the incident leaving it\\\hline
+\end{longtable}
+\end{tablesize}
+
+\section{Scope}
+
+\textbf{In scope.} The project covers the full path of a security alert: ingestion from Wazuh~\cite{wazuh}, including network alerts that Suricata~\cite{suricata} forwards through the Wazuh agent; normalisation and enrichment; detection and correlation; planning by an orchestrator; execution by six specialist agents; human approval of risky actions; verification; learning; and a web dashboard. It also covers self-healing at two levels, the platform's own services and the changes it makes to protected machines.
+
+\textbf{Response actions.} Four endpoint actions are supported in code: blocking an IP address with the Uncomplicated Firewall (UFW), isolating a host through Wazuh Active Response, disabling an account in Active Directory or locally on Linux, and stopping a process on Linux or Windows.
+
+\textbf{Out of scope.} The platform is a laboratory prototype that runs on one host. High availability, multiple tenants, a visual playbook editor and large-scale load testing are not part of the project. The language model is used as published, without fine-tuning.
+
+\section{Literature Review/Existing Solutions}
+\label{sec:literature}
+
+\subsection{Security orchestration and its limits}
+Gartner grouped security orchestration, incident response and threat intelligence tools under the name SOAR in 2017~\cite{gartner2017}. Islam et al.\ reviewed academic and industrial sources on security orchestration and describe it as the integration and coordination of separate security tools and people~\cite{islam2019}. SOC surveys continue to describe staffing as a central difficulty~\cite{sans2022}. Three limits of playbook automation motivate this project: a playbook does only what its author foresaw; it does not learn from the incidents it handled; and it commonly reports success when a command was issued, not when the environment changed.
+
+\subsection{Language model agents}
+Yao et al.\ proposed ReAct, in which a language model alternates between reasoning and acting, and uses the observed result to decide what to do next~\cite{react}. \ProjectName{} applies a bounded form of this idea (Section~\ref{sec:orchestrator}). It uses the open Qwen2.5 model family~\cite{qwen25}, served locally by Ollama~\cite{ollama}, so that incident data does not leave the host for planning. Language models that read untrusted text can be manipulated by instructions hidden in that text, known as indirect prompt injection~\cite{greshake}. Alert data is controlled in part by attackers, so this risk applies directly to an agentic SOAR.
+
+\subsection{Memory, threat intelligence and anomaly detection}
+Sentence-BERT produces sentence embeddings whose distance reflects similarity of meaning~\cite{sbert}, which allows past incidents to be searched by behaviour and not only by exact fields. MISP is an established open platform for sharing threat intelligence~\cite{misp2016}. Isolation Forest detects anomalies by how easily a point can be separated from the rest of the data~\cite{iforest}, and CICIDS2017 is a public data set of benign and attack traffic that is often used to train such detectors~\cite{cicids}.
+
+\subsection{Self-healing systems}
+Kephart and Chess described self-healing as one of the properties of autonomic computing: a system that detects, diagnoses and repairs its own faults~\cite{kephart2003}. \ProjectName{} applies this to its containers and security changes.
+
+\subsection{Existing solutions}
+Table~\ref{tab:existing} compares the platform with well-known products. It rests on public documentation; no product was tested.
+
+\begin{tablesize}
+\begin{longtable}{|L{0.25}|L{0.36}|L{0.39}|}
+\caption{Existing solutions compared with \ProjectName{}}\label{tab:existing}\\
+\hline\headrow \thead{Solution} & \thead{Main character} & \thead{Difference from \ProjectName{}}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Solution} & \thead{Main character} & \thead{Difference from \ProjectName{}}\\\hline\endhead
+Cortex XSOAR, Splunk SOAR, IBM QRadar SOAR & Commercial SOAR suites with large integration libraries & Broader and more mature. Automation relies on playbooks written in advance.\\\hline
+Microsoft Sentinel automation & Automation rules and workflow playbooks inside a cloud SIEM & Tied to one cloud. \ProjectName{} runs on premises.\\\hline
+Shuffle & Open-source workflow automation for security & General workflow editor, not centred on detection or incident memory.\\\hline
+TheHive~\cite{thehive} & Case management and incident response platform & Complements a SOAR. \ProjectName{} is designed to open cases in it.\\\hline
+\ProjectName{} & Agentic loop from detection to verification, learning and self-healing & Few integrations, single host, laboratory maturity.\\\hline
+\end{longtable}
+\end{tablesize}
+
+\section{Project Statement}
+\label{sec:statement}
+
+Existing SOAR automation depends on static playbooks, learns little from past incidents and seldom verifies that a response took effect. New attack behaviour is therefore handled poorly, false alarms return, and a failed response can go unnoticed.
+
+This project builds and evaluates a platform that closes these gaps. It detects attacks, plans a response using context and memory, keeps a person in control of high-risk actions, verifies each change in the real environment, and restores its own failed components. One forecast put the SOAR market at USD 2.3 billion by 2027~\cite{marketsandmarkets}. The work supports United Nations Sustainable Development Goals 8, 9 and 16.

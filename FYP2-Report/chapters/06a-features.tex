@@ -1,0 +1,202 @@
+% System features SF1 to SF11
+\subsection{Alert ingestion and normalisation}
+\label{sf:1}
+\subsubsection{Description and Priority}
+Collects alerts from Wazuh and converts them to one validated format. Priority: High.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} A new alert appears in the Wazuh indexer. \textit{Response:} The alert is read, checked, normalised and passed on.
+  \item \textit{Stimulus:} An alert has an unknown format. \textit{Response:} It is stored as a failed event with the reason.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF1-1}: The system shall read new Wazuh alerts continuously and continue from its last position after a restart.
+  \item \textbf{REQ-SF1-2}: The system shall accept Wazuh, Suricata and UFW formats.
+  \item \textbf{REQ-SF1-3}: The system shall reject invalid events and keep them for inspection.
+  \item \textbf{REQ-SF1-4}: The system shall drop repeated alerts within the configured time window.
+\end{itemize}
+
+\subsection{Enrichment and detection}
+\label{sf:2}
+\subsubsection{Description and Priority}
+Adds context, maps the event to a technique and decides whether it is an incident. Priority: High.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} A normalised event arrives. \textit{Response:} Context is added and a technique and severity are assigned.
+  \item \textit{Stimulus:} Events from one source show several attack stages. \textit{Response:} They are correlated and the severity is raised.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF2-1}: The system shall add asset importance and, where available, user department and location.
+  \item \textbf{REQ-SF2-2}: The system shall map events to MITRE ATT\&CK techniques.
+  \item \textbf{REQ-SF2-3}: The system shall score network events without a matching rule for anomaly.
+  \item \textbf{REQ-SF2-4}: The system shall group events of the same source and technique within 60 seconds.
+  \item \textbf{REQ-SF2-5}: The system shall calculate severity by Equation~\ref{eq:severity}.
+\end{itemize}
+
+\subsection{Orchestration and planning}
+\label{sf:3}
+\subsubsection{Description and Priority}
+Produces a safe task plan for every incident. Priority: High.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} An incident is published. \textit{Response:} Similar incidents are retrieved and a plan is stored with its reasoning.
+  \item \textit{Stimulus:} The language model fails. \textit{Response:} A rule-based plan is used.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF3-1}: The system shall choose between fast path, validated policy and language model.
+  \item \textbf{REQ-SF3-2}: The system shall enforce severity and approval rules on every plan.
+  \item \textbf{REQ-SF3-3}: The system shall save workflow state so that an incident can continue after a restart.
+  \item \textbf{REQ-SF3-4}: The system shall record the reasoning of every plan.
+\end{itemize}
+
+\subsection{Investigation and threat intelligence}
+\label{sf:4}
+\subsubsection{Description and Priority}
+Collects evidence about the source and the course of the attack. Priority: High.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} An investigation task is dispatched. \textit{Response:} Reputation, timeline and lateral movement are reported.
+  \item \textit{Stimulus:} No source answers. \textit{Response:} Confidence is recorded as unknown.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF4-1}: The system shall query VirusTotal and MISP for the source address.
+  \item \textbf{REQ-SF4-2}: The system shall build a timeline of the previous 24 hours.
+  \item \textbf{REQ-SF4-3}: The system shall look for the same user on other hosts.
+  \item \textbf{REQ-SF4-4}: The system shall calculate a confidence value from the sources that answered.
+\end{itemize}
+
+\subsection{Automated response and containment}
+\label{sf:5}
+\subsubsection{Description and Priority}
+Carries out the planned actions on machines. Priority: High.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} Triage and investigation are complete and no approval is needed. \textit{Response:} The planned actions run and are recorded.
+  \item \textit{Stimulus:} A target is protected. \textit{Response:} The action is refused and reported as skipped.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF5-1}: The system shall block an address on the victim and on all managed Linux firewalls.
+  \item \textbf{REQ-SF5-2}: The system shall isolate a host through Wazuh.
+  \item \textbf{REQ-SF5-3}: The system shall disable a directory account or lock a local Linux account.
+  \item \textbf{REQ-SF5-4}: The system shall stop a process on Linux and Windows.
+  \item \textbf{REQ-SF5-5}: The system shall check protection rules before every action.
+\end{itemize}
+
+\subsection{Human approval}
+\label{sf:6}
+\subsubsection{Description and Priority}
+Keeps a person in control of high-risk actions. Priority: High.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} A plan has severity 9 or 10, or involves a privileged account. \textit{Response:} The actions are held and an analyst is notified.
+  \item \textit{Stimulus:} The analyst approves. \textit{Response:} Exactly the approved action is released.
+  \item \textit{Stimulus:} No decision is made in time. \textit{Response:} The request expires and nothing runs.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF6-1}: The system shall hold response and containment until a decision is recorded.
+  \item \textbf{REQ-SF6-2}: The system shall show the exact action and its parameters.
+  \item \textbf{REQ-SF6-3}: The system shall accept only one decision for each request.
+  \item \textbf{REQ-SF6-4}: The system shall refuse to run an action that differs from the approved one.
+  \item \textbf{REQ-SF6-5}: The system shall require a reason for a rejection.
+\end{itemize}
+
+\subsection{Verification of responses}
+\label{sf:7}
+\subsubsection{Description and Priority}
+Confirms that changes took effect and remain in force. Priority: High.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} An agent records a change. \textit{Response:} The target is checked at 0, 5 and 15 minutes.
+  \item \textit{Stimulus:} A change has been undone. \textit{Response:} It is applied again once, then escalated.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF7-1}: The system shall check the real state of the target, not the report of the agent.
+  \item \textbf{REQ-SF7-2}: The system shall re-apply a lost change once.
+  \item \textbf{REQ-SF7-3}: The system shall escalate a second failure to a person.
+  \item \textbf{REQ-SF7-4}: The system shall treat an unreachable target as unknown.
+\end{itemize}
+
+\subsection{Self-healing}
+\label{sf:8}
+\subsubsection{Description and Priority}
+Restores failed parts of the platform. Priority: High.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} An agent sends no heartbeat for 30 seconds. \textit{Response:} Its container is restarted and the event is recorded.
+  \item \textit{Stimulus:} The orchestrator fails. \textit{Response:} It is restarted and open incidents continue.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF8-1}: The system shall monitor heartbeats every 10 seconds.
+  \item \textbf{REQ-SF8-2}: The system shall restart a failed component and measure its recovery time.
+  \item \textbf{REQ-SF8-3}: The system shall return abandoned tasks to the queue.
+  \item \textbf{REQ-SF8-4}: The system shall escalate repeated failures.
+\end{itemize}
+
+\subsection{Learning and memory}
+\label{sf:9}
+\subsubsection{Description and Priority}
+Turns closed incidents into knowledge for later decisions. Priority: Medium.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} An incident is closed. \textit{Response:} Metrics, narrative, embedding and post-mortem are stored.
+  \item \textit{Stimulus:} An analyst marks a false alarm. \textit{Response:} The pattern is stored and later matches are lowered in severity.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF9-1}: The system shall store a behavioural description of every closed incident.
+  \item \textbf{REQ-SF9-2}: The system shall retrieve similar incidents during planning.
+  \item \textbf{REQ-SF9-3}: The system shall lower severity by 2 for a known false alarm.
+  \item \textbf{REQ-SF9-4}: The system shall suggest tuning of detection rules.
+\end{itemize}
+
+\subsection{Notification and case management}
+\label{sf:10}
+\subsubsection{Description and Priority}
+Informs people and external tools. Priority: Medium.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} An incident is confirmed or needs approval. \textit{Response:} A message and a case update are queued.
+  \item \textit{Stimulus:} The external system is unavailable. \textit{Response:} Delivery is repeated later.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF10-1}: The system shall send messages to Slack for new incidents, approvals, results and escalations.
+  \item \textbf{REQ-SF10-2}: The system shall open and update one TheHive case for each confirmed incident.
+  \item \textbf{REQ-SF10-3}: The system shall not store the same event twice.
+  \item \textbf{REQ-SF10-4}: The system shall remove known secrets from outgoing text.
+\end{itemize}
+
+\subsection{Dashboard and access control}
+\label{sf:11}
+\subsubsection{Description and Priority}
+Presents the state of the platform and controls access. Priority: High.
+
+\subsubsection{Stimulus/Response Sequences}
+\begin{itemize}
+  \item \textit{Stimulus:} A user signs in. \textit{Response:} The pages allowed for the user's role are shown.
+  \item \textit{Stimulus:} A user requests an account. \textit{Response:} An administrator must approve it.
+\end{itemize}
+\subsubsection{Functional Requirements}
+\begin{itemize}
+  \item \textbf{REQ-SF11-1}: The system shall provide the screens in Table~\ref{tab:screens}.
+  \item \textbf{REQ-SF11-2}: The system shall support the roles administrator, analyst and viewer.
+  \item \textbf{REQ-SF11-3}: The system shall support two-step verification and single sign-on.
+  \item \textbf{REQ-SF11-4}: The system shall produce a PDF report for an incident.
+\end{itemize}

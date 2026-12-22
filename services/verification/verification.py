@@ -32,7 +32,7 @@ import redis
 sys.stdout.reconfigure(line_buffering=True)
 sys.path.insert(0, "/app")
 
-from shared import settings, timing
+from shared import ad, settings, timing
 from shared.notifications import emit
 from shared.action_policy import process_policy
 from shared.lab import find_vm, find_vm_for_target, ip_in_text, load_inventory, ssh_exec
@@ -51,10 +51,6 @@ PROBE_PORT = settings.env_int("VERIFY_PROBE_PORT", default=22)
 WAKE_KEY = "verification:wake"
 
 AD_SERVER = settings.env("AD_SERVER", default="")
-AD_BIND_USER = settings.env("AD_BIND_USER", "AD_USER", default="")
-AD_BIND_PASS = settings.env("AD_BIND_PASS", "AD_PASS", default="")
-AD_BASE_DN = settings.env("AD_BASE_DN", default="dc=lab,dc=local")
-AD_USE_SSL = settings.env_bool("AD_USE_SSL", default=False)
 
 DRIFT_ALERT_CHANNEL = "alerts:drift_detected"
 INVENTORY = load_inventory()
@@ -192,12 +188,8 @@ def check_account_disabled(username: str, expected: dict) -> dict:
     if not (VERIFY_LDAP and AD_SERVER):
         return {"ok": None, "reason": "LDAP verification disabled (set AD_SERVER / VERIFY_LDAP)"}
     try:
-        from ldap3 import ALL, Connection, Server
-        from ldap3.utils.conv import escape_filter_chars
-        conn = Connection(Server(AD_SERVER, use_ssl=AD_USE_SSL, get_info=ALL, connect_timeout=5),
-                          user=AD_BIND_USER, password=AD_BIND_PASS, auto_bind=True, receive_timeout=10)
-        conn.search(AD_BASE_DN, f"(sAMAccountName={escape_filter_chars(username)})",
-                    attributes=["userAccountControl"])
+        conn = ad.connect()
+        conn.search(ad.base_dn(), ad.user_filter(username), attributes=["userAccountControl"])
         if not conn.entries:
             conn.unbind()
             return {"ok": None, "reason": f"user {username} not found in AD"}
@@ -258,16 +250,14 @@ def reapply(row: dict, expected: dict) -> str:
                 return f"local account re-locked on {vm['name']}: {'ok' if ok else out.strip()[:120]}"
         elif AD_SERVER:
             try:
-                from ldap3 import ALL, MODIFY_REPLACE, Connection, Server
-                from ldap3.utils.conv import escape_filter_chars
-                conn = Connection(Server(AD_SERVER, use_ssl=AD_USE_SSL, get_info=ALL, connect_timeout=5),
-                                  user=AD_BIND_USER, password=AD_BIND_PASS, auto_bind=True)
-                conn.search(AD_BASE_DN, f"(sAMAccountName={escape_filter_chars(target)})",
+                from ldap3 import MODIFY_REPLACE
+                conn = ad.connect()
+                conn.search(ad.base_dn(), ad.user_filter(target),
                             attributes=["userAccountControl", "distinguishedName"])
                 if conn.entries:
                     e = conn.entries[0]
                     conn.modify(e.distinguishedName.value, {"userAccountControl": [
-                        (MODIFY_REPLACE, [int(e.userAccountControl.value) | 0x0002])]})
+                        (MODIFY_REPLACE, [str(int(e.userAccountControl.value) | 0x0002)])]})
                     result = conn.result.get("description")
                     conn.unbind()
                     return f"AD account re-disabled: {result}"

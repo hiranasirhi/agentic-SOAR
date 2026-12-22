@@ -1,0 +1,21 @@
+\begin{tikzpicture}[x=1cm,y=1cm]
+\cmp[ext]{wz}{1.5}{0}{3.0}{1.1}{\faSatelliteDish}{Wazuh indexer}{alerts}
+\cmp{p}{5.9}{0}{3.0}{1.1}{\faDownload}{Poller}{keeps a bookmark}
+\node[tube,minimum height=2.7cm,minimum width=0.75cm] (t1) at (10.35,0) {raw-alerts};
+\cmp{n}{14.85}{0}{3.0}{1.1}{\faFilter}{Normaliser}{one schema}
+\node[tube,minimum height=3.0cm,minimum width=0.75cm] (t2) at (14.85,-1.95) {normalized-events};
+\cmp{e}{10.35}{-1.95}{3.0}{1.1}{\faTags}{Enricher}{adds context}
+\node[tube,minimum height=2.8cm,minimum width=0.75cm] (t3) at (5.9,-1.95) {enriched-events};
+\cmp{w}{1.5}{-1.95}{3.0}{1.1}{\faPen}{Event writer}{searchable copy}
+\cmp[ext]{ix}{1.5}{-3.9}{3.0}{1.1}{\faSatelliteDish}{Wazuh indexer}{\texttt{soar-events}}
+\cmp{d}{5.9}{-3.9}{3.0}{1.1}{\faCrosshairs}{Detection}{decides, scores}
+\node[tube,minimum height=2.4cm,minimum width=0.75cm] (t4) at (10.35,-3.9) {incidents};
+\cmp[brain]{o}{14.85}{-3.9}{3.0}{1.1}{\faProjectDiagram}{Orchestrator}{plans the response}
+\node[tube,minimum height=2.7cm,minimum width=0.75cm,draw=pRed,fill=pRedL] (t5) at (10.35,-5.7) {failed-events};
+\cmp{q}{14.85}{-5.7}{3.0}{1.1}{\faExclamationTriangle}{Dead letters}{to PostgreSQL}
+\draw[flow] (wz)-- node[lab,above=1pt,fill=none]{HTTPS} (p);
+\draw[flow] (p)--(t1); \draw[flow] (t1)--(n); \draw[flow] (n)--(t2); \draw[flow] (t2)--(e); \draw[flow] (e)--(t3); \draw[flow] (t3)--(w);
+\draw[flow] (w)--(ix); \draw[flow] (t3)--(d); \draw[flow] (d)--(t4); \draw[flow] (t4)--(o); \draw[flow] (t5)--(q);
+\draw[ctrl,draw=pRed] (d.south) |- (t5.west);
+\node[lab,text=pRed,anchor=north] at (6.9,-5.8) {invalid events, also from the normaliser};
+\end{tikzpicture}

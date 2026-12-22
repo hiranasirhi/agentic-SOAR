@@ -1,0 +1,194 @@
+\chapter{Methodology}
+\label{ch:methodology}
+
+The project follows design science research, in which knowledge is gained by building an artefact for a real problem and evaluating it~\cite{hevner2004}. Development was iterative and followed the six phases of the proposal: infrastructure, data pipeline, detection with the orchestrator, specialist agents, self-healing with the dashboard, and evaluation. The resulting system has five layers. Telemetry is produced outside the platform by security tools. A streaming pipeline turns alerts into incidents. An orchestrator plans the response to each incident. Specialist agents carry out the plan. A final layer verifies the results, repairs the platform and shows its state to analysts. Services communicate through Kafka topics, HTTP and shared stores, so each can be developed, restarted and tested separately. This chapter first shows the method as a diagram and then describes each part as it is implemented in the source code. Where the implementation differs from the proposal, the difference is stated.
+
+\section{Methodology Diagram}
+
+Figure~\ref{fig:method} shows the development method. Each of the six phases produced a working part of the platform, and the findings of the evaluation started the next iteration.
+
+\begin{figure}[H]
+\centering
+\input{figures/method}
+\caption{Development method in six iterative phases}
+\label{fig:method}
+\end{figure}
+
+Figure~\ref{fig:architecture} shows the architecture that resulted. It is read from top to bottom:
+\begin{itemize}
+  \item \textbf{Sources.} Wazuh collects events from its agents and from Suricata. The platform reads alerts from Wazuh and has no sensors of its own.
+  \item \textbf{Ingestion and detection.} Four services exchange events through Apache Kafka, and the last of them publishes incidents.
+  \item \textbf{Agentic intelligence.} The orchestrator plans each incident with the help of the language model and distributes the work to six agents. Only this layer changes external machines.
+  \item \textbf{Assurance, data and human interaction.} Verification checks the changes, the watchdog restarts failed containers, three stores keep the state, and analysts work through the dashboard.
+\end{itemize}
+External systems are in the purple column on the right. The coloured dot on each connection gives its state on 22 December 2026, so that a component is not taken as proven merely because it is drawn. All platform services run from one Docker Compose file. Ollama runs directly on the host, and ChromaDB is embedded in the orchestrator.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/architecture}
+\caption[Layered architecture of \ProjectName{}]{Layered architecture of \ProjectName{}. Dots show how far each external connection has been verified}
+\label{fig:architecture}
+\end{figure}
+
+\section{Methodology Description}
+
+\subsection{How an incident is handled}
+Figure~\ref{fig:response} follows one alert from the monitored host to the incident memory, in five stages. In the first two, the alert is collected, checked, enriched and scored; events that are invalid, repeated or harmless leave the path early. In the planning stage one of three planners is chosen (Section~\ref{sec:orchestrator}). In the fourth stage triage and investigation work side by side, and the confirmed severity then decides between closing the incident, acting at once, and waiting for an analyst. In the last stage the change is verified on the target while the analyst is informed, and the closed incident is stored for later use.
+
+Incident data is held in three places. Redis holds live state such as plans, task status and heartbeats. PostgreSQL holds the durable record: incidents, actions, approvals, verification checks, metrics and the audit log. ChromaDB holds the searchable memory of past incidents.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/lifecycle}
+\caption{Life cycle of a security event, from alert to learning}
+\label{fig:response}
+\end{figure}
+
+\subsection{Data pipeline and Kafka}
+\label{sec:pipeline}
+Apache Kafka carries events between the pipeline services. Each service reads one topic and writes the next, as shown in Figure~\ref{fig:pipeline}. Two services read the enriched events independently: detection, which looks for incidents, and the event writer, which keeps a searchable copy. An event that cannot be processed is kept with its reason and does not block the events behind it.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/pipeline}
+\caption{Event pipeline: services (boxes) and the Kafka topics between them (cylinders)}
+\label{fig:pipeline}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Poller.} Queries the Wazuh indexer every two seconds by default, with an overlap window so that late alerts are not missed. It can also accept alerts pushed by the Wazuh manager. Its bookmark is stored on a volume and survives a restart.
+  \item \textbf{Normaliser.} Converts Wazuh, Suricata and UFW formats to one validated schema. It drops known noise, repeated alert identifiers, and identical content seen within 60 seconds (compared by SHA-256 fingerprint). Invalid events go to \code{failed-events}.
+  \item \textbf{Enricher.} Adds asset importance, user department from Active Directory, location and a MITRE ATT\&CK hint. Location needs the GeoLite2 database~\cite{geolite}, which is not installed in the current deployment, so public addresses have no location at present.
+  \item \textbf{Detection engine.} Decides whether an event is an incident and publishes it to \code{incidents}.
+  \item \textbf{Supporting services.} One service copies enriched events to the indexer so that investigations can search them. Another stores failed events in PostgreSQL. A monitor sends a marker through the whole pipeline and records its travel time and any backlog.
+\end{itemize}
+
+\subsection{Detection and severity}
+\label{sec:detection}
+The detection engine maps an event to a MITRE ATT\&CK technique by Wazuh rule number first, then by keywords in the rule description, and by file path for file integrity alerts. If no rule applies to a network event, an Isolation Forest model~\cite{iforest} gives an anomaly score. Events from the same source are correlated over 15 minutes to reveal several attack stages, and repeated events with the same source and technique within 60 seconds are grouped into one incident.
+
+Each incident receives a severity from 1 to 10. Detection and triage share one formula:
+\begin{equation}
+S = \min\bigl(10,\ \max(1,\ R + A + P + K + N - F)\bigr)
+\label{eq:severity}
+\end{equation}
+where $R$ is the Wazuh rule level scaled to 1--10, $A$ is asset importance (high 1, critical 2), $P$ is 1 for a privileged account, $K$ is 1 for two attack stages and 2 for three or more, $N$ is 1 for an anomaly, and $F$ is 2 when the pattern was a false alarm before. Table~\ref{tab:bands} shows how severity determines handling.
+
+\begin{tablesize}
+\begin{longtable}{|C{0.14}|L{0.28}|L{0.58}|}
+\caption{Severity bands and how they are handled}\label{tab:bands}\\
+\hline\headrow \thead{Severity} & \thead{Decision} & \thead{Agents used}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Severity} & \thead{Decision} & \thead{Agents used}\\\hline\endhead
+1--3 & Close as noise & Triage, notification\\\hline
+4--5 & Monitor only & Triage, investigation, notification\\\hline
+6--8 & Respond automatically & Triage, investigation, response and/or containment, notification\\\hline
+9--10 & Human approval required & As for 6--8, but response and containment wait for an analyst\\\hline
+\end{longtable}
+\end{tablesize}
+
+\subsection{Orchestrator and planning}
+\label{sec:orchestrator}
+The orchestrator is a FastAPI service that runs a LangGraph~\cite{langgraph} workflow for each incident and saves its state in Redis after each step. The workflow first retrieves similar past incidents and checks for known false alarms. It then chooses one of three planners:
+
+\begin{enumerate}
+  \item \textbf{Fast path} for single-stage incidents of severity 1 to 3. No language model is used.
+  \item \textbf{Validated policy} for well-understood patterns. Eleven conditions must hold, among them a known playbook, severity 4 to 8, a single attack stage, no critical asset and no privileged account.
+  \item \textbf{Language model} for everything else. Qwen2.5 14B returns a short structured decision: severity, need for approval, and which agents and actions to use. Program code expands it into a task plan.
+\end{enumerate}
+
+If the model's decision breaks a rule, the violations are returned to it as an observation for one revision. This is a bounded form of ReAct~\cite{react}: the model does \emph{not} choose its own tools or continue for an open number of steps, which is narrower than the reasoning loop described in the proposal. If the model is unavailable or its answer is invalid, a rule-based plan is used.
+
+Whatever the planner produced, program code then enforces the safety rules. Severity can never be lowered below the detected value, unknown agents are removed, and approval is always required for severity 9 or above and for privileged accounts.
+
+\subsection{Agents and their coordination}
+\label{sec:agents}
+Agents do not call one another. Each asks the orchestrator for work over HTTP and receives a task only when the tasks it depends on have finished. Figure~\ref{fig:agents} shows this coordination. The upper part takes decisions: the language model only proposes, and the safety rules are applied to every proposal. The lower part carries decisions out. The numbers give the order in which the agents work, and the bottom row names the systems that each one uses. Table~\ref{tab:agents} lists the roles.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/agents}
+\caption{Multi-agent architecture: the orchestrator dispatches, agents report back}
+\label{fig:agents}
+\end{figure}
+
+\needspace{3in}
+\begin{tablesize}
+\begin{longtable}{|L{0.17}|L{0.51}|L{0.32}|}
+\caption{Specialist agents}\label{tab:agents}\\
+\hline\headrow \thead{Agent} & \thead{Role in the implementation} & \thead{Systems used}\\\hline\endfirsthead
+\caption[]{(continued)}\\
+\hline\headrow \thead{Agent} & \thead{Role in the implementation} & \thead{Systems used}\\\hline\endhead
+Triage & Confirms severity, estimates the blast radius by fixed rules, estimates the false-positive probability from memory, and chooses the handling band & Orchestrator memory API\\\hline
+Investigation & Checks the reputation of the source address, rebuilds a 24-hour timeline, looks for lateral movement, and calculates a threat intelligence confidence & VirusTotal, MISP, Wazuh indexer\\\hline
+Response & Acts on the victim: block address, isolate host, disable account, stop process & SSH, Wazuh API, Active Directory\\\hline
+Containment & Blocks the attacker on every managed Linux firewall & SSH and UFW\\\hline
+Notification & Writes the analyst report and delivers events to case management and chat & TheHive, Slack, language model\\\hline
+Learning & After closure, records metrics, stores the incident in memory, writes a post-mortem and suggests rule tuning & PostgreSQL, ChromaDB, language model\\\hline
+\end{longtable}
+\end{tablesize}
+
+\FloatBarrier
+\subsection{Investigation, response and threat intelligence}
+Triage and investigation run in parallel, and response and containment wait for both (Figure~\ref{fig:response}). Investigation queries its sources at the same time. VirusTotal answers are cached for 24 hours. If no source answers, the confidence is recorded as \emph{unknown}, not as zero, so that missing data is not mistaken for a clean result. An account is never disabled when the confidence is unknown or below 0.5.
+
+The targets of an action (address, host, account, process) come from the incident record and never from text written by the model. Protected addresses, managed machines, privileged accounts and security processes are refused. An action refused by policy is reported as skipped, not as failed.
+
+Figure~\ref{fig:sequence} shows the same incident as an exchange of messages over time. Two properties can be seen in it. First, the agents always ask for work and the orchestrator never pushes it, so an agent that restarts simply asks again. Second, the final state is reported by the verification service, which reads the target itself, and not by the agent that made the change. The framed part takes place only when approval is needed.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/sequence}
+\caption{Sequence of messages during the handling of one incident}
+\label{fig:sequence}
+\end{figure}
+
+\subsection{Human approval}
+\label{sec:approval}
+When approval is required, the orchestrator stores one request in PostgreSQL containing the exact action, its parameters and a SHA-256 hash of them, and pauses the workflow. Figure~\ref{fig:approval} shows who acts at each step, with one column for the platform, the agents, the analyst and the target. The analyst decides in the dashboard. The orchestrator checks the analyst's signed session and that the hash shown to the analyst matches the stored action. The dispatcher and the agent check again before anything runs, and the agent uses only the approved parameters. A request with no decision within the time limit (15 minutes by default) expires and the action is not executed. Three outcomes are therefore possible, and only an approval that passes every check leads to a change on the target.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/approval}
+\caption{Human-in-the-loop approval workflow}
+\label{fig:approval}
+\end{figure}
+
+\FloatBarrier
+\subsection{Verification and self-healing}
+\label{sec:verification}
+Every change made by response or containment is recorded as an expected state. The verification service compares it with the real machine immediately, after 5 minutes and after 15 minutes. A firewall block, for example, counts only if the rule is present in the kernel. On the first deviation the change is applied again; on the second the incident is escalated to a person. MTTR ends at the first successful check, so an unverified response has no MTTR.
+
+At platform level, each agent sends a heartbeat every 10 seconds. If a heartbeat is missing for 30 seconds the watchdog restarts the container, records the event and returns abandoned tasks to the queue. If the orchestrator fails, it is restarted and unfinished incidents continue from their saved workflow state.
+
+\subsection{Learning and incident memory}
+After an incident closes, the learning agent writes a short behavioural narrative of what happened. The narrative is converted to an embedding with the \code{all-MiniLM-L6-v2} Sentence-BERT model~\cite{sbert} and stored in ChromaDB. A second collection holds patterns that analysts marked as false alarms. When a new incident is planned, both collections are searched. Similar incidents are given to the model as context, and a false-alarm match lowers the severity by 2. Low-severity incidents on the fast path skip this search.
+
+\subsection{Dashboard and backend communication}
+The dashboard is a React application served by a FastAPI backend. The browser requests JSON over HTTPS and refreshes every 10 seconds. The backend reads PostgreSQL and Redis for display and forwards approval decisions to the orchestrator together with the analyst's signed session token. Users have one of three roles (administrator, analyst, viewer). Two-step verification and single sign-on through OpenID Connect are supported.
+
+\subsection{Data model}
+The PostgreSQL schema defines 22 tables. Figure~\ref{fig:er} shows those at the centre of incident handling. Almost every record belongs to one row of \code{incidents}. Two of these relationships, to \code{metrics} and \code{approval\_requests}, are enforced by foreign keys (solid lines). The others are links by incident identifier that the application maintains without a database constraint (dashed lines). User accounts, sessions and the audit log form a separate group. Only the main columns are shown.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/er}
+\caption{Entity relationship diagram of the core tables}
+\label{fig:er}
+\end{figure}
+
+\subsection{Deployment}
+\label{sec:deployment}
+The platform runs on one Windows host with Docker. Figure~\ref{fig:deployment} groups the containers by function and gives the number of services in each group. The browser reaches the platform only through the Caddy proxy. Docker Compose defines 23 long-running services in the default profile and optional ones for single sign-on, laboratory simulation and evaluation. The language model runs on the host to use its graphics card (8 GB of memory). Laboratory machines are separate and are reached through an encrypted private network (Tailscale). Wazuh's manager and indexer share one server, and MISP and Active Directory share another.
+
+\begin{figure}[!htbp]
+\centering
+\input{figures/deployment}
+\caption{Deployment of \ProjectName{} and its external systems}
+\label{fig:deployment}
+\end{figure}
+
+\FloatBarrier
+\subsection{Evaluation method}
+\label{sec:evalmethod}
+Two forms of evaluation were designed. The \textbf{laboratory evaluation} launches Atomic Red Team tests on victim machines and measures from the moment of attack. The \textbf{replay benchmark} inserts Wazuh-format alerts for the same twelve scenarios into the first Kafka topic and follows each incident to verification. The replay benchmark exercises the real pipeline, orchestrator, agents and verification, but not Wazuh itself. Both can run in two conditions: condition A, the full system, and condition B, a rule-based baseline dispatcher that uses fixed responses and has neither a language model nor an approval step. Chapter~\ref{ch:experiments} reports which of these were completed.

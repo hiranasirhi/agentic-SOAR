@@ -1,0 +1,23 @@
+% Values: PROTEGO dashboard, Agent Health page, 22 December 2026 (Figure: agent monitoring)
+\begin{tikzpicture}
+\begin{axis}[/pgf/number format/assume math mode=true,width=14.6cm,height=6.4cm,xbar stacked,bar width=11pt,xmin=0,xmax=132,y dir=reverse,
+ symbolic y coords={Triage,Investigation,Response,Containment,Notification,Learning},ytick=data,enlarge y limits=0.12,
+ tick label style={font=\dsmall},axis line style={draw=pLine!60},xmajorgrids,grid style={pLine!18},tick style={draw=none},xlabel={Tasks recorded in December 2026},xlabel style={font=\dsmall},
+ legend style={at={(0.5,1.03)},anchor=south,draw=none,font=\dsmall,legend columns=3,column sep=6pt},area legend,
+ after end axis/.code={
+\node[text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont] at (axis cs:63,Triage) {126};
+\node[text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont] at (axis cs:63,Investigation) {126};
+\node[text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont] at (axis cs:18.5,Response) {37};
+\node[text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont] at (axis cs:42,Response) {10};
+\node[text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont] at (axis cs:88.5,Response) {83};
+\node[text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont] at (axis cs:17,Containment) {34};
+\node[text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont] at (axis cs:79,Containment) {90};
+\node[text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont] at (axis cs:61.5,Notification) {123};
+\node[text=white,font=\sffamily\bfseries\fontsize{7}{8}\selectfont] at (axis cs:62.5,Learning) {125};
+ }]
+\addplot[fill=pTeal,draw=none] coordinates {(126,Triage)(126,Investigation)(37,Response)(0,Containment)(123,Notification)(125,Learning)};
+\addplot[fill=pRed,draw=none] coordinates {(0,Triage)(0,Investigation)(10,Response)(34,Containment)(4,Notification)(0,Learning)};
+\addplot[fill=pLine!75,draw=none] coordinates {(0,Triage)(0,Investigation)(83,Response)(90,Containment)(0,Notification)(0,Learning)};
+\legend{Completed,Failed,Not run (approval or safety rule)}
+\end{axis}
+\end{tikzpicture}

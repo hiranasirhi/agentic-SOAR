@@ -7,7 +7,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 
-from shared import thehive_client as hive
+from shared import settings, thehive_client as hive
 from shared.approvals import connect, run
 from shared.notifications import OPENS_CASE, deliver_slack
 from shared.redact import redact
@@ -17,6 +17,10 @@ OUTAGE_PAUSE_SECONDS = 60
 # auth / licence / permission problems need a person; retry less often
 CONFIG_PAUSE_SECONDS = 900
 HEALTH_SECONDS = 300
+BATCH = 50
+# Slack messages that waited longer than this (after an outage) are dropped, so
+# the channel is not flooded with old alerts. 0 sends them however old they are.
+SLACK_MAX_AGE_HOURS = settings.env_int("SLACK_MAX_AGE_HOURS", default=6)
 
 
 def _line(label, value):
@@ -202,10 +206,19 @@ def cycle():
     # not repeated. TheHive updates are safe to repeat.
     run("UPDATE notification_events SET slack_status = 'unconfirmed' WHERE slack_status = 'sending' AND slack_next_at < NOW()")
     run("UPDATE notification_events SET thehive_status = 'pending' WHERE thehive_status = 'sending' AND thehive_next_at < NOW()")
-    rows = run("""SELECT id, slack_status, thehive_status FROM notification_events
-                  WHERE (slack_status = 'pending' AND slack_next_at <= NOW())
-                     OR (thehive_status = 'pending' AND thehive_next_at <= NOW()) ORDER BY id LIMIT 50""")
-    for ev in rows:
+    if SLACK_MAX_AGE_HOURS > 0:
+        run("""UPDATE notification_events SET slack_status = 'skipped', last_error = 'slack: too old to send'
+               WHERE slack_status = 'pending' AND created_at < NOW() - %s * INTERVAL '1 hour'""", (SLACK_MAX_AGE_HOURS,))
+    # One batch per channel: a TheHive backlog must not keep Slack messages waiting.
+    due = {}
+    for channel in ("thehive", "slack"):
+        if channel == "thehive" and time.time() < _paused_until:
+            continue
+        for ev in run(f"""SELECT id, slack_status, thehive_status FROM notification_events
+                          WHERE {channel}_status = 'pending' AND {channel}_next_at <= NOW()
+                          ORDER BY id LIMIT {BATCH}""") or []:
+            due[ev["id"]] = ev
+    for _, ev in sorted(due.items()):
         if ev["thehive_status"] == "pending" and time.time() >= _paused_until:
             try:
                 deliver_hive(ev["id"])

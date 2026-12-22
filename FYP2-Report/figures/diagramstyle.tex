@@ -1,0 +1,51 @@
+% =====================================================================
+%  Shared drawing style for every diagram: palette, components, icons.
+%  Colours follow the PROTEGO interface (aqua #85CED1 on charcoal).
+% =====================================================================
+
+\newcommand{\dfont}{\renewcommand{\baselinestretch}{1}\sffamily\fontsize{8}{9.6}\selectfont}
+\newcommand{\dsmall}{\renewcommand{\baselinestretch}{1}\sffamily\fontsize{7}{8.4}\selectfont}
+\tikzset{
+  every node/.append style={font=\dfont,text=pSlate,execute at begin node={\hyphenpenalty=10000\exhyphenpenalty=10000\relax}},
+  % --- component families -------------------------------------------
+  fam/.style 2 args={draw=#1,fill=#2,line width=0.6pt},
+  svc/.style={fam={pTeal}{pMist}}, brain/.style={fam={pNavy}{pNavyL}}, data/.style={fam={pAmber}{pAmberL}},
+  human/.style={fam={pGreen}{pGreenL}}, ext/.style={fam={pPlum}{pPlumL}}, bad/.style={fam={pRed}{pRedL}},
+  plainb/.style={fam={pLine}{white}},
+  comp/.style={rounded corners=2.5pt,align=center,inner sep=3pt},
+  % --- flowchart shapes ----------------------------------------------
+  stp/.style={comp,minimum height=8.5mm},
+  term/.style={comp,rounded corners=4.2mm,minimum height=8.5mm,inner xsep=9pt},
+  dec/.style={diamond,aspect=2.2,align=center,inner sep=0.5pt,draw=pNavy,fill=white,line width=0.7pt,font=\dsmall},
+  cyl/.style={cylinder,shape border rotate=90,aspect=0.22,align=center,inner sep=3pt},
+  tube/.style={cylinder,shape border rotate=0,aspect=0.35,align=center,inner xsep=4pt,inner ysep=2.5pt,data,font=\ttfamily\fontsize{7}{8}\selectfont},
+  bar/.style={fill=pSlate,draw=none,rounded corners=0.5pt,minimum height=1.3mm,inner sep=0pt},
+  % --- grouping ------------------------------------------------------
+  band/.style={rounded corners=4pt,draw=pLine!45,fill=pFog,line width=0.5pt},
+  zone/.style={rounded corners=5pt,draw=pTeal,line width=0.9pt,fill=white},
+  subzone/.style={rounded corners=4pt,draw=pLine,dash pattern=on 3pt off 2pt,line width=0.6pt},
+  tab/.style={rounded corners=3pt,fill=pSlate,text=white,font=\sffamily\bfseries\fontsize{7}{8.4}\selectfont,align=center,inner sep=3pt},
+  ztitle/.style={font=\sffamily\bfseries\fontsize{8}{9.6}\selectfont,text=pTeal,inner sep=2pt},
+  % --- connectors ----------------------------------------------------
+  flow/.style={-{Stealth[length=2.1mm,width=1.7mm]},draw=pLine,line width=0.75pt,rounded corners=2.5pt},
+  both/.style={flow,{Stealth[length=2.1mm,width=1.7mm]}-{Stealth[length=2.1mm,width=1.7mm]}},
+  trunk/.style={-{Stealth[length=2.8mm,width=2.6mm]},draw=pTeal,line width=1.6pt,rounded corners=3pt},
+  trunkboth/.style={trunk,{Stealth[length=2.8mm,width=2.6mm]}-{Stealth[length=2.8mm,width=2.6mm]}},
+  ctrl/.style={flow,dash pattern=on 3pt off 2pt},
+  lab/.style={font=\dsmall,fill=white,inner sep=1.5pt,align=center,text=pSlate},
+  labf/.style={lab,fill=pFog},
+  num/.style={circle,fill=pTeal,text=white,font=\sffamily\bfseries\fontsize{6.5}{7}\selectfont,inner sep=0pt,minimum size=3.6mm},
+}
+% \cmp[family]{name}{x}{y}{width}{height}{icon}{Title}{subtitle}: box with icon
+\newcommand{\cmp}[9][svc]{%
+  \node[#1,comp,minimum width=#5cm,minimum height=#6cm] (#2) at (#3,#4) {};
+  \node[inner sep=0pt,font=\fontsize{10.5}{11}\selectfont] at ($(#2.west)+(0.4,0)$) {\color{pTeal}#7};
+  \node[inner sep=0pt,anchor=west,align=left,text width=\dimexpr #5cm-0.92cm\relax] at ($(#2.west)+(0.78,0)$)
+    {\textbf{#8}\if\relax\detokenize{#9}\relax\else\\[1pt]{\dsmall #9}\fi};}
+% \status{node}{color}: verification state of an external connection
+\newcommand{\status}[2]{\fill[#2,draw=white,line width=0.6pt] ($(#1.north east)+(-0.14,-0.14)$) circle (0.105);}
+\newcommand{\person}[4][pGreen]{% [colour]{name}{(x,y)}{label}
+  \begin{scope}[shift={#3}]
+    \fill[#1] (0,0.42) circle (0.17); \fill[#1] (-0.3,-0.12) arc (180:0:0.3 and 0.33) -- cycle;
+    \node[align=center,anchor=north] at (0,-0.17) {#4}; \coordinate (#2) at (0,0.12);
+  \end{scope}}

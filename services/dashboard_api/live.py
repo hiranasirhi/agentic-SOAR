@@ -121,6 +121,9 @@ def stage_counts():
 _deps = {"checked_at": None, "items": []}
 
 
+DEPENDENCY_TIMEOUT = settings.env_int("DEPENDENCY_TIMEOUT_SECONDS", default=4)
+
+
 def _tcp(url, default_port):
     if not url:
         return {"state": "not_configured", "detail": "not set in .env"}
@@ -128,7 +131,7 @@ def _tcp(url, default_port):
     try:
         port = u.port or default_port
         start = time.time()
-        with socket.create_connection((u.hostname, port), timeout=4):
+        with socket.create_connection((u.hostname, port), timeout=DEPENDENCY_TIMEOUT):
             return {"state": "ok", "detail": f"{u.hostname}:{port} reachable",
                     "ms": round((time.time() - start) * 1000)}
     except Exception as e:
@@ -175,8 +178,10 @@ def _check_all():
         if not isinstance(vm, dict) or not vm.get("host"):
             continue
         windows = "win" in str(vm.get("os") or vm.get("name") or "").lower()
-        checks.append((f"VM {vm.get('name')}", "Windows lab VM (port 3389)" if windows else "Linux lab VM (SSH)",
-                       lambda h=vm["host"], p=3389 if windows else 22: _tcp(f"tcp://{h}", p)))
+        # SSH on both systems: it is what the response agent and verification use.
+        # RDP (3389) is never used and is often closed in the guest's firewall.
+        checks.append((f"VM {vm.get('name')}", f"{'Windows' if windows else 'Linux'} lab VM (SSH)",
+                       lambda h=vm["host"], p=int(vm.get("ssh_port") or 22): _tcp(f"tcp://{h}", p)))
     items = []
     for name, role, fn in checks:
         try:

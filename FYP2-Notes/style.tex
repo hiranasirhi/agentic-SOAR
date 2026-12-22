@@ -1,0 +1,71 @@
+% Shared look of the three notes documents (same palette and diagrams as the report)
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{mathptmx}
+\usepackage[scaled=0.92]{helvet}
+\renewcommand{\ttdefault}{cmtt}
+\usepackage{amsmath,amssymb,microtype}
+\usepackage[a4paper,margin=2.2cm,headheight=16pt,headsep=12pt,footskip=26pt]{geometry}
+\setlength{\parindent}{0pt}\setlength{\parskip}{6pt plus 1pt minus 1pt}
+\linespread{1.06}\raggedbottom\emergencystretch=2.5em
+\clubpenalty=10000\widowpenalty=10000
+\usepackage{needspace}
+\usepackage[table]{xcolor}
+\input{figures/diagramstyle-colours}
+\usepackage{array,longtable,calc,graphicx,adjustbox}
+\graphicspath{{figures/img/}}
+\usepackage{enumitem}\setlist{itemsep=2pt,topsep=2pt,parsep=0pt,leftmargin=1.5em}
+\renewcommand{\arraystretch}{1.22}\arrayrulecolor{pLine!45}
+\setlength{\LTpre}{6pt}\setlength{\LTpost}{8pt}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{\dimexpr #1\linewidth-2\tabcolsep-1.3\arrayrulewidth\relax}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{\dimexpr #1\linewidth-2\tabcolsep-1.3\arrayrulewidth\relax}}
+\newcommand{\thead}[1]{\textcolor{white}{\textbf{#1}}}
+\newcommand{\headrow}{\rowcolor{pSlate}}
+\newenvironment{tablesize}{\begingroup\small\sloppy}{\endgroup}
+\usepackage{fontawesome5,tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,shapes.misc,shapes.multipart,shapes.symbols,fit,calc,backgrounds,decorations.pathreplacing}
+\usepackage{pgfplots}\pgfplotsset{compat=1.17}
+\input{figures/diagramstyle}
+\usepackage[skins,breakable]{tcolorbox}
+\usepackage[nobottomtitles*]{titlesec}\renewcommand{\bottomtitlespace}{.17\textheight}
+\titleformat{\section}{\bfseries\fontsize{16}{20}\selectfont\raggedright\color{pTeal}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\bfseries\fontsize{12.5}{16}\selectfont\raggedright\color{pSlate}}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{18pt plus 2pt}{6pt}
+\titlespacing*{\subsection}{0pt}{12pt plus 2pt}{3pt}
+\setcounter{tocdepth}{1}\makeatletter\let\oldlsec\l@section\renewcommand{\l@section}[2]{\vspace{-5pt}\oldlsec{#1}{#2}}\makeatother
+\usepackage[font=small,labelfont={bf,color=pTeal},skip=6pt]{caption}
+\usepackage{float}\renewcommand{\topfraction}{.9}\renewcommand{\bottomfraction}{.8}\renewcommand{\textfraction}{.08}\renewcommand{\floatpagefraction}{.75}
+\usepackage{fancyhdr}\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\textcolor{pSlate}{PROTEGO panel notes}}
+\fancyhead[R]{\small\textcolor{pTeal}{\MemberTitle}}
+\fancyfoot[L]{\footnotesize\textcolor{pLine}{Facts as of 22 December 2026}}
+\fancyfoot[R]{\textbf{\thepage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\usepackage[hyphens]{url}
+\usepackage[hidelinks,bookmarksnumbered]{hyperref}
+\hypersetup{pdftitle={PROTEGO panel notes: \MemberTitle}}
+\urlstyle{tt}
+\newcommand{\code}[1]{\texttt{\small #1}}
+% ---- depth levels ----
+\newcommand{\lvtag}[4]{\tikz[baseline=(t.base)]\node[draw=#1,fill=#2,rounded corners=2pt,inner xsep=4pt,inner ysep=1pt,font=\sffamily\bfseries\fontsize{7.5}{8}\selectfont,text=#3](t){\strut #4};}
+\DeclareRobustCommand{\lvE}{\lvtag{pTeal}{pTeal}{white}{EXPLAIN}}
+\DeclareRobustCommand{\lvU}{\lvtag{pTeal}{pMist}{pTeal}{UNDERSTAND}}
+\DeclareRobustCommand{\lvA}{\lvtag{pLine}{pFog}{pSlate}{AWARE}}
+\pdfstringdefDisableCommands{\def\lvE{}\def\lvU{}\def\lvA{}}
+% ---- boxes ----
+\newtcolorbox{say}{enhanced,breakable,colback=pMist,colframe=pTeal,boxrule=0pt,leftrule=2.5pt,arc=0pt,left=8pt,right=8pt,top=5pt,bottom=5pt,before upper={\textbf{\textcolor{pTeal}{Say it like this.}}\ }}
+\newtcolorbox{careful}{enhanced,breakable,colback=pRedL,colframe=pRed,boxrule=0pt,leftrule=2.5pt,arc=0pt,left=8pt,right=8pt,top=5pt,bottom=5pt,before upper={\textbf{\textcolor{pRed}{Be careful.}}\ }}
+\newcommand{\files}[1]{\par{\raggedright\small\textcolor{pLine}{\textbf{Open to revise:} #1}\par}}
+\newcommand{\qa}[2]{\needspace{4\baselineskip}\textbf{\textcolor{pTeal}{Q.}\ #1}\\*#2\par\vspace{3pt}}
+\newcommand{\script}[3]{\needspace{4\baselineskip}\textbf{#1}\hfill\textcolor{pLine}{\small #2}\\*#3\par}
+\newcommand{\chk}[1]{\item[$\square$] #1}
+\newcommand{\fitfig}[3][!htbp]{\begin{figure}[#1]\centering\begin{adjustbox}{max width=\linewidth,max totalheight=0.8\textheight}\input{figures/#2}\end{adjustbox}\caption{#3}\end{figure}}
+\newcommand{\titleblock}[2]{\begin{center}{\includegraphics[height=30pt]{protego-logo}}\\[10pt]
+{\bfseries\fontsize{22}{27}\selectfont \MemberTitle\par}\vspace{4pt}{\large\textcolor{pTeal}{Notes for the FYP panel}\par}\vspace{6pt}
+{\color{pAqua}\rule{0.2\linewidth}{1.6pt}}\end{center}
+\textbf{Your part in one sentence.} #1
+
+#2}
+% closing rule of a table: unlike \hline it cannot be left alone on the next page
+\makeatletter\newcommand{\lastline}{\noalign{{\CT@arc@\hrule height\arrayrulewidth}}}\makeatother

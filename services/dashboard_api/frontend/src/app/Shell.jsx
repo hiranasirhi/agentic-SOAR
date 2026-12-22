@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, ROLE_LABEL } from '../lib/api.js';
 import { useApp, go } from '../lib/hooks.js';
+import { useTheme } from '../lib/theme.js';
 import { Icon } from '../ui/icons.jsx';
 import { Logo } from '../ui/Logo.jsx';
 
@@ -33,6 +34,13 @@ function usePendingUsers(enabled) {
   return n;
 }
 
+function ThemeToggle() {
+  const [theme, toggle] = useTheme(), light = theme === 'light';
+  return <button type="button" className="theme-toggle" role="switch" aria-checked={light} aria-label="Light mode" title={`Switch to ${light ? 'dark' : 'light'} mode`} onClick={toggle}>
+    <span className="ico"><Icon name={light ? 'sun' : 'moon'} size={18} /></span><span className="label">Light mode</span><span className="track" aria-hidden="true" />
+  </button>;
+}
+
 export default function Shell({ section, crumb, children }) {
   const { profile, isAdmin, signOut, user } = useApp();
   const [open, setOpen] = useState(false);
@@ -56,6 +64,7 @@ export default function Shell({ section, crumb, children }) {
         {NAV.filter(g => g[2] !== 'admin' || isAdmin).map(([label, items]) => <div key={label} className="nav-group"><div className="side-label">{label}</div>
           {items.map(([k, t, i]) => <a key={k} href={`#/${k}`} title={t} aria-current={section === k ? 'page' : undefined}><span className="ico"><Icon name={i} size={18} /></span><span className="label">{t}</span>{count(k) > 0 && <span className="count" title={k === 'analyst' ? 'Waiting for a decision' : 'Account requests'}>{count(k)}</span>}</a>)}</div>)}
       </nav>
+      <ThemeToggle />
       <div className="side-foot">
         <span className="avatar" aria-hidden="true">{(profile?.display_name ?? user ?? '?').charAt(0)}</span>
         <span className="who-text"><b>{profile?.display_name ?? user}</b><small>{ROLE_LABEL[profile?.role] ?? 'Viewer'}</small></span>

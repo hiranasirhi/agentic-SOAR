@@ -1,0 +1,172 @@
+/* ==========================================================================
+   PROTEGO themes. Loaded after app.css and site.css, which hold the dark
+   (default) theme and are not changed by anything here.
+   1. The theme switch in the sidebar (both themes).
+   2. The light theme: <html data-theme="light">. Aqua Splash #85CED1 on
+      Light Grey #D3D3D3.
+   Light rules use :where(), which adds no specificity, so each one wins only
+   over the dark rule with the same selector. Copy the selector exactly.
+   ========================================================================== */
+
+/* ------------------------------------------------------------ 1. theme switch */
+.theme-toggle{flex:none;margin-top:auto;display:flex;align-items:center;gap:11px;width:100%;padding:6px 10px;border:0;border-radius:10px;background:none;color:var(--muted);font-weight:500;font-size:13.5px;text-align:left;white-space:nowrap;transition:color .2s,background .2s}
+.theme-toggle+.side-foot{margin-top:0}
+.theme-toggle:hover{color:var(--text);background:var(--surface-2)}
+.theme-toggle .ico{width:30px;height:30px;flex:none;display:grid;place-items:center}
+.theme-toggle .label{flex:1}
+.theme-toggle .track{position:relative;flex:none;width:34px;height:20px;border-radius:99px;background:var(--surface-3);border:1px solid var(--line-2);transition:background .2s}
+.theme-toggle .track::after{content:"";position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:var(--muted);transition:transform .2s var(--ease),background .2s}
+.theme-toggle[aria-checked=true] .track{background:var(--aqua)}
+.theme-toggle[aria-checked=true] .track::after{transform:translateX(14px);background:var(--ink)}
+@media(max-width:1180px){.theme-toggle{justify-content:center;padding:4px}.theme-toggle .label,.theme-toggle .track{display:none}}
+@media(max-width:720px){.theme-toggle{justify-content:flex-start;padding:6px 10px}.theme-toggle .label,.theme-toggle .track{display:block}}
+
+/* ------------------------------------------------------------ 2. light theme: tokens */
+:root[data-theme="light"]{
+  color-scheme:light;
+  /* --aqua fills; --aqua-text is for text and icons; --aqua-data for chart marks, dots, bars */
+  --aqua:#85CED1;--aqua-2:#6fc0c4;--aqua-3:#2f8d92;--aqua-text:#115a61;--aqua-data:#2f9196;
+  --aqua-soft:rgba(133,206,209,.26);--aqua-line:rgba(47,145,150,.55);--aqua-glow:rgba(47,145,150,.22);
+  --base:#6b7278;
+  --bg:#D3D3D3;--bg-2:#ececed;
+  --surface:#f8f9f9;--surface-2:#eceeee;--surface-3:#dee1e2;
+  --line:#dadddf;--line-2:#bfc4c6;
+  --text:#16191b;--muted:#42494e;--faint:#555c61;
+  --ink:#0d2223;
+  --ok:#1c7c47;--warn:#a05f00;--bad:#c4303b;--violet:#6a56c9;
+  --critical:var(--bad);--medium:var(--warn);--low:var(--aqua-data);
+  --accent:var(--aqua-data);
+  --ok-text:#14582f;--warn-text:#744400;--bad-text:#8a1c26;
+  --ok-soft:rgba(28,124,71,.1);--warn-soft:rgba(200,130,20,.14);--bad-soft:rgba(196,48,59,.09);
+  --ok-line:rgba(28,124,71,.45);--warn-line:rgba(160,95,0,.5);--bad-line:rgba(196,48,59,.45);
+  --shadow-1:0 1px 2px rgba(22,25,27,.07);--shadow-2:0 10px 28px rgba(22,25,27,.18);--shadow-3:0 24px 60px rgba(22,25,27,.22);
+}
+/* Small coloured marks need the deeper aqua to stand out on a light card. */
+:where([data-theme="light"]) :is(.chart,.legend,.stackbar,.stack-legend,.bar,.meter,.feed,.dot-s,.chip,.step,.live){--aqua:var(--aqua-data)}
+
+/* ------------------------------------------------------------ light: app.css */
+:where([data-theme="light"]) :focus-visible{outline-color:var(--aqua-text)}
+:where([data-theme="light"]) ::selection{background:rgba(133,206,209,.6)}
+:where([data-theme="light"]) a{color:var(--aqua-text)}
+:where([data-theme="light"]) .t-blue,
+:where([data-theme="light"]) nav a[aria-current] .ico,
+:where([data-theme="light"]) .crumb a:hover,
+:where([data-theme="light"]) .icon-btn.ghost:hover,
+:where([data-theme="light"]) .link,
+:where([data-theme="light"]) .btn.ghost,
+:where([data-theme="light"]) a.stat-i:hover .go,
+:where([data-theme="light"]) .agent-h .ico,
+:where([data-theme="light"]) .lstep.ok .n,
+:where([data-theme="light"]) .key{color:var(--aqua-text)}
+
+:where([data-theme="light"]) .side{border-right-color:var(--line-2)}
+:where([data-theme="light"]) nav a:hover .ico,
+:where([data-theme="light"]) .theme-toggle:hover{background:var(--surface-3)}
+:where([data-theme="light"]) nav a[aria-current]:hover .ico{background:none}
+:where([data-theme="light"]) .side .icon-btn.ghost:hover{background:var(--surface-3)}
+:where([data-theme="light"]) .nav-ind{background:rgba(133,206,209,.55)}
+:where([data-theme="light"]) .nav-ind::before{background:var(--aqua-text)}
+:where([data-theme="light"]) nav .count{color:#fff}
+:where([data-theme="light"]) .top{background:rgba(236,236,237,.92);border-bottom-color:var(--line-2)}
+:where([data-theme="light"]) .offline-inline{background:#f7dfe1;color:var(--bad-text);border-color:var(--bad-line)}
+
+:where([data-theme="light"]) .btn.primary{border-color:#68b7bb}
+:where([data-theme="light"]) .btn.primary:hover{border-color:#4fa3a7}
+:where([data-theme="light"]) .btn.primary:active{background:#5fb3b7}
+:where([data-theme="light"]) .btn.danger{background:var(--bad-soft);border-color:var(--bad-line);color:var(--bad-text)}
+:where([data-theme="light"]) .btn.danger:hover{background:rgba(196,48,59,.17)}
+:where([data-theme="light"]) .pop{background:var(--surface);box-shadow:var(--shadow-2)}
+
+:where([data-theme="light"]) :is(.card,.stats){border-color:#c6cacc;box-shadow:var(--shadow-1)}
+:where([data-theme="light"]) .agent.st-bad{border-color:var(--bad-line)}
+:where([data-theme="light"]) .agent.st-warn{border-color:var(--warn-line)}
+:where([data-theme="light"]) .approval{border-color:var(--warn-line);box-shadow:var(--shadow-1)}
+:where([data-theme="light"]) .approval.done-ok{border-color:var(--ok-line)}
+:where([data-theme="light"]) .approval.done-bad{border-color:var(--bad-line)}
+:where([data-theme="light"]) .node.down,
+:where([data-theme="light"]) .lstep.bad{border-color:var(--bad-line)}
+
+:where([data-theme="light"]) .chip{color:#2f363a}
+:where([data-theme="light"]) .chip.ok{color:var(--ok-text);background:var(--ok-soft);border-color:var(--ok-line)}
+:where([data-theme="light"]) .chip.warn{color:var(--warn-text);background:var(--warn-soft);border-color:var(--warn-line)}
+:where([data-theme="light"]) .chip.bad{color:var(--bad-text);background:var(--bad-soft);border-color:var(--bad-line)}
+:where([data-theme="light"]) .chip.run{color:#0f4f55}
+:where([data-theme="light"]) .sev{color:#0f4f55}
+:where([data-theme="light"]) .sev.medium{color:var(--warn-text);background:rgba(200,130,20,.18);border-color:var(--warn-line)}
+:where([data-theme="light"]) .sev.critical{color:var(--bad-text);background:rgba(196,48,59,.14);border-color:var(--bad-line)}
+:where([data-theme="light"]) .ticks i.done,
+:where([data-theme="light"]) .ticks i.ok{background:var(--ok-soft);color:var(--ok-text)}
+:where([data-theme="light"]) .ticks i.bad{background:var(--bad-soft);color:var(--bad-text)}
+
+:where([data-theme="light"]) thead th{box-shadow:inset 0 -1px var(--line-2)}
+:where([data-theme="light"]) tr.go:hover td,
+:where([data-theme="light"]) tr.go:focus-visible td{background:rgba(133,206,209,.2)}
+:where([data-theme="light"]) tr.hl td{background:rgba(200,130,20,.09)}
+
+:where([data-theme="light"]) .tip{background:var(--surface);box-shadow:var(--shadow-2)}
+:where([data-theme="light"]) .toast{background:var(--surface);box-shadow:var(--shadow-2)}
+:where([data-theme="light"]) .toast.bad{border-color:var(--bad-line)}
+:where([data-theme="light"]) dialog{box-shadow:var(--shadow-3)}
+:where([data-theme="light"]) dialog::backdrop{background:rgba(48,54,57,.45)}
+:where([data-theme="light"]) .lstep.idle{opacity:.92}
+:where([data-theme="light"]) .steps-list,
+:where([data-theme="light"]) .mfa-codes p{color:var(--muted)}
+@media(max-width:720px){
+  :where([data-theme="light"]) .side{box-shadow:12px 0 40px rgba(22,25,27,.25)}
+  :where([data-theme="light"]) body.nav-open .scrim{background:rgba(48,54,57,.45)}
+}
+
+/* ------------------------------------------------------------ light: site.css */
+:where([data-theme="light"]) .eyebrow,
+:where([data-theme="light"]) .hl,
+:where([data-theme="light"]) .hd-side span.on,
+:where([data-theme="light"]) .hd-dot.run,
+:where([data-theme="light"]) .facts b,
+:where([data-theme="light"]) .lp-num,
+:where([data-theme="light"]) .v-title svg,
+:where([data-theme="light"]) .v-merge,
+:where([data-theme="light"]) .v-reason-h,
+:where([data-theme="light"]) .vl-node>svg,
+:where([data-theme="light"]) .v-retrieve svg,
+:where([data-theme="light"]) .v-log svg,
+:where([data-theme="light"]) .wf2 li.done .wf2-ico,
+:where([data-theme="light"]) .wf2 button:hover .wf2-ico,
+:where([data-theme="light"]) .arch2-item svg,
+:where([data-theme="light"]) .arch2-sub svg,
+:where([data-theme="light"]) .arch2-base svg,
+:where([data-theme="light"]) .lp-ticks svg,
+:where([data-theme="light"]) .hitl2-acts svg,
+:where([data-theme="light"]) .pt-tabs button.on,
+:where([data-theme="light"]) .pt-list svg,
+:where([data-theme="light"]) .pt-agents .al-row svg,
+:where([data-theme="light"]) .stack2-mono,
+:where([data-theme="light"]) .b-tile>svg,
+:where([data-theme="light"]) .b-wide code,
+:where([data-theme="light"]) .b-orbit span,
+:where([data-theme="light"]) .foot2 nav a:hover,
+:where([data-theme="light"]) .foot2 .nav-link:hover,
+:where([data-theme="light"]) .auth-back:hover,
+:where([data-theme="light"]) .eye:hover,
+:where([data-theme="light"]) .auth-note{color:var(--aqua-text)}
+:where([data-theme="light"]) .wf2 li.on button:hover .wf2-ico{color:var(--ink)}
+:where([data-theme="light"]) .auth-note.warn{color:var(--warn)}
+
+:where([data-theme="light"]) .site-bg .dots{background-image:radial-gradient(rgba(22,25,27,.13) 1px,transparent 1.2px)}
+:where([data-theme="light"]) .site-bg .glow{background:radial-gradient(closest-side,rgba(133,206,209,.35),transparent)}
+:where([data-theme="light"]) .site-nav.solid{background:rgba(236,236,237,.92)}
+:where([data-theme="light"]) .nav-link:hover{background:rgba(22,25,27,.06)}
+:where([data-theme="light"]) .site-nav nav .nav-link.cur{background:rgba(22,25,27,.08)}
+:where([data-theme="light"]) :is(.hd,.lp-vis,.hitl2,.pt-frame,.auth-card){box-shadow:var(--shadow-3)}
+:where([data-theme="light"]) .hd-steps li.new{background:rgba(133,206,209,.14)}
+:where([data-theme="light"]) :is(.v-reason p,.lp-ticks li,.pt-reason p,.pt-list li,.reason-grid li){color:var(--muted)}
+:where([data-theme="light"]) .hitl2-why{color:var(--warn-text);background:var(--warn-soft);border-color:var(--warn-line)}
+:where([data-theme="light"]) .stack2-i small.cfg{color:var(--warn-text)}
+:where([data-theme="light"]) .auth-card{border-color:#c6cacc}
+:where([data-theme="light"]) .fld.has-err .field{border-color:var(--bad)}
+:where([data-theme="light"]) .fld-err{color:var(--bad-text)}
+:where([data-theme="light"]) .auth-err{color:var(--bad-text);background:var(--bad-soft);border-color:var(--bad-line)}
+:where([data-theme="light"]) .auth-ok{background:var(--ok-soft);border-color:var(--ok-line)}
+:where([data-theme="light"]) .al-row:hover{background:rgba(133,206,209,.16)}
+:where([data-theme="light"]) .attention{background:#f6ecd8;border-color:var(--warn-line)}
+:where([data-theme="light"]) .reason-card{border-color:var(--bad-line)}
+@media(max-width:860px){:where([data-theme="light"]) .site-nav.open{background:rgba(236,236,237,.98)}}
