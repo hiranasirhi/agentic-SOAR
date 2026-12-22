@@ -1,6 +1,8 @@
 # PROTEGO: FYP-2 report (LaTeX)
 
-`FYP2_Report.pdf` is the compiled report. Everything else is its source.
+`FYP2_Report.pdf` is the compiled report and `FYP2_Report.docx` is the same report for Microsoft Word. Everything else is the LaTeX source.
+
+The two are separate copies: a change made in one must also be made in the other. In Word, after editing, press Ctrl+A then F9 to refresh the contents, lists, numbers and references. The diagrams in the Word file are pictures; their editable form is in `figures/`.
 
 ## Compile on Overleaf
 
